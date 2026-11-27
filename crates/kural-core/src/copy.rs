@@ -97,6 +97,12 @@ pub const VOICE_UNCLEAR_RETRY_NOTICE: BilingualCopy = BilingualCopy {
     en: "Didn't catch that clearly — please speak again.",
 };
 
+/// Neutral retry prompt displayed when an AI query cannot be answered right now.
+pub const AI_RETRY_PROMPT: BilingualCopy = BilingualCopy {
+    ta: "தயவுசெய்து மீண்டும் கேட்கவும்.",
+    en: "Please try asking again.",
+};
+
 /// Bilingual confirmation toast when automatic or manual Start-screen voice routing opens Kids mode.
 pub const AGE_MODE_OPENED_KIDS: BilingualCopy = BilingualCopy {
     ta: "குழந்தைகள் பகுதி திறக்கப்பட்டது",
@@ -172,6 +178,7 @@ mod tests {
             VOICE_LOOP_OFF_NOTICE,
             VOICE_LOOP_SILENCE_STOP_NOTICE,
             VOICE_UNCLEAR_RETRY_NOTICE,
+            AI_RETRY_PROMPT,
             AGE_MODE_OPENED_KIDS,
             AGE_MODE_OPENED_YOUTH,
             AGE_MODE_OPENED_ADULT,

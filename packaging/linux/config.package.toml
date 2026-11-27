@@ -1,7 +1,7 @@
 [paths]
-kural_db = "/usr/share/thiruvalluvar-ai/data/thirukkural.db"
+kural_db = "/usr/share/thiruvalluvar-ai-pro/data/thirukkural.db"
 user_state_db = "data/user_state.db"
-models_dir = "/usr/share/thiruvalluvar-ai/models"
+models_dir = "/usr/share/thiruvalluvar-ai-pro/models"
 
 [audio]
 input_device = "default"
@@ -39,4 +39,35 @@ tts_cache_max_bytes = 16777216
 [ui]
 viewport_mode = "desktop"
 toast_duration_ms = 1800
+
+[cloud]
+# Cloud AI providers (NVIDIA NIM, Gemini, OpenCode Zen, OpenRouter).
+# Keep API keys out of config.toml; store them exclusively in ~/.config/thiruvalluvar-ai-pro/secrets.toml,
+# ./secrets.toml, .env, or KURAL_*_API_KEYS.
+enabled = true
+skip_local_onnx = true
+request_timeout_ms = 15000
+key_cooldown_secs = 60
+quota_cooldown_secs = 300
+reasoning_order = ["nvidia_nim", "gemini", "opencode", "openrouter"]
+
+nvidia_nim_api_base = "https://integrate.api.nvidia.com/v1"
+nvidia_nim_model = "nvidia/nemotron-3-ultra-550b-a55b"
+nvidia_nim_fallback_model = "nvidia/llama-3.3-nemotron-super-49b-v1.5"
+nvidia_nim_api_keys = []
+
+gemini_api_base = "https://generativelanguage.googleapis.com/v1beta"
+gemini_vertex_api_base = "https://aiplatform.googleapis.com/v1/publishers/google"
+gemini_stt_model = "gemini-2.5-flash"
+gemini_reasoning_model = "gemini-2.5-flash"
+gemini_tts_model = "gemini-2.5-flash-preview-tts"
+gemini_api_keys = []
+
+opencode_api_base = "https://opencode.ai/zen/v1"
+opencode_model = "big-pickle"
+opencode_api_keys = []
+
+openrouter_api_base = "https://openrouter.ai/api/v1"
+openrouter_model = "nvidia/nemotron-3-super-120b-a12b:free"
+openrouter_api_keys = []
 

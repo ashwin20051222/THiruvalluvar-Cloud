@@ -32,14 +32,14 @@ use std::time::Duration;
 const WINDOW_ICON_PNG: &[u8] = include_bytes!("../../../packaging/linux/icons/128x128.png");
 
 const USAGE_TEXT: &str = "\
-Usage: thiruvalluvar-ai [--config PATH] [--pi-preview | --pi7-preview | --pi7-hd-preview | --kiosk] [--verify-layout] [--version] [--help]
+Usage: thiruvalluvar-ai-pro [--config PATH] [--pi-preview | --pi7-preview | --pi7-hd-preview | --kiosk] [--verify-layout] [--version] [--help]
 
 Options:
   --config PATH     Load configuration from PATH (also via KURAL_CONFIG env var)
   --pi-preview      Force 3.5-inch LCD preview window (480x320)
   --pi7-preview     Force 7-inch standard LCD preview window (800x480)
   --pi7-hd-preview  Force 7-inch HD LCD preview window (1024x600)
-  --kiosk           Borderless fullscreen kiosk mode (Raspberry Pi / cage)
+  --kiosk           Borderless fullscreen kiosk mode (fullscreen / cage)
   --verify-layout   Run automated headless WebKitGTK DOM geometry audit
   -V, --version     Print version information and exit
   -h, --help        Print this help message and exit";
@@ -212,7 +212,7 @@ fn effective_viewport_mode(config_mode: &str, cli: &CliOptions) -> &'static str 
 }
 
 fn build_desktop_config(mode: &str, backend: BackendHandle) -> Config {
-    let mut wb = WindowBuilder::new().with_title("Thiruvalluvar AI — திருவள்ளுவர் AI");
+    let mut wb = WindowBuilder::new().with_title("Thiruvalluvar AI Pro — திருவள்ளுவர் AI Pro");
     if let Some(icon) = load_window_icon() {
         wb = wb.with_window_icon(Some(icon));
     }
@@ -247,7 +247,7 @@ fn build_desktop_config(mode: &str, backend: BackendHandle) -> Config {
     Config::new()
         .with_window(wb)
         .with_menu(None)
-        .with_data_directory(std::env::temp_dir().join("kural-webkit-cache"))
+        .with_data_directory(std::env::temp_dir().join("thiruvalluvar-ai-pro-webkit-cache"))
         .with_disable_context_menu(true)
         .with_disable_drag_drop_handler(true)
         .with_navigation_handler(|uri| uri.starts_with("dioxus://"))
@@ -282,17 +282,20 @@ pub fn run_app() {
         return;
     }
     if cli.show_version {
-        println!("thiruvalluvar-ai {}", env!("CARGO_PKG_VERSION"));
+        println!("thiruvalluvar-ai-pro {}", env!("CARGO_PKG_VERSION"));
         return;
     }
 
-    let config = match AppConfig::load(cli.config.as_deref()) {
+    let mut config = match AppConfig::load(cli.config.as_deref()) {
         Ok(c) => c,
         Err(err) => {
             eprintln!("Failed to load configuration: {err}");
             std::process::exit(1);
         }
     };
+    if cli.verify_layout {
+        config.cloud.enabled = false;
+    }
 
     let viewport_mode = effective_viewport_mode(&config.ui.viewport_mode, &cli);
     let auto_adapt_screen = should_auto_adapt_screen(viewport_mode, &cli);
@@ -301,7 +304,7 @@ pub fn run_app() {
     let backend = match BackendHandle::start(config) {
         Ok(b) => b,
         Err(err) => {
-            eprintln!("Failed to start offline Thiruvalluvar AI backend: {err}");
+            eprintln!("Failed to start Thiruvalluvar AI backend: {err}");
             std::process::exit(1);
         }
     };
@@ -891,6 +894,275 @@ mod tests {
                         line.trim()
                     );
                 }
+            }
+        }
+    }
+
+    fn strip_test_module_and_comments(src: &str) -> String {
+        let mut active = String::with_capacity(src.len());
+        for line in src.lines() {
+            if line.trim_start().starts_with("#[cfg(test)]") {
+                break;
+            }
+            active.push_str(line);
+            active.push('\n');
+        }
+
+        let bytes = active.as_bytes();
+        let mut out = String::with_capacity(active.len());
+        let mut i = 0;
+        let mut in_string = false;
+        let mut block_depth = 0usize;
+
+        while i < bytes.len() {
+            if block_depth > 0 {
+                if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'*' {
+                    block_depth += 1;
+                    i += 2;
+                    continue;
+                }
+                if i + 1 < bytes.len() && bytes[i] == b'*' && bytes[i + 1] == b'/' {
+                    block_depth -= 1;
+                    i += 2;
+                    continue;
+                }
+                if bytes[i] == b'\n' {
+                    out.push('\n');
+                }
+                i += 1;
+                continue;
+            }
+
+            if !in_string && i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'/' {
+                while i < bytes.len() && bytes[i] != b'\n' {
+                    i += 1;
+                }
+                continue;
+            }
+            if !in_string && i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'*' {
+                block_depth = 1;
+                i += 2;
+                continue;
+            }
+
+            let ch = active[i..].chars().next().expect("valid utf-8");
+            let ch_len = ch.len_utf8();
+            if in_string {
+                out.push(ch);
+                i += ch_len;
+                if ch == '\\' && i < bytes.len() {
+                    let esc = active[i..].chars().next().expect("valid utf-8");
+                    out.push(esc);
+                    i += esc.len_utf8();
+                } else if ch == '"' {
+                    in_string = false;
+                }
+                continue;
+            }
+
+            if ch == '"' {
+                in_string = true;
+            }
+            out.push(ch);
+            i += ch_len;
+        }
+        out
+    }
+
+    fn extract_user_facing_literals(cleaned: &str) -> Vec<(usize, String, String)> {
+        let mut literals = Vec::new();
+        let bytes = cleaned.as_bytes();
+        let mut i = 0usize;
+        let mut line = 1usize;
+
+        while i < bytes.len() {
+            // Skip Rust raw string literals like r#"..."# (e.g., inline JS DOM audit script).
+            if bytes[i] == b'r' {
+                let mut k = i + 1;
+                while k < bytes.len() && bytes[k] == b'#' {
+                    k += 1;
+                }
+                if k < bytes.len() && bytes[k] == b'"' {
+                    let hashes = k - (i + 1);
+                    i = k + 1;
+                    while i < bytes.len() {
+                        if bytes[i] == b'\n' {
+                            line += 1;
+                        }
+                        if bytes[i] == b'"' {
+                            let mut h = 0;
+                            while h < hashes && i + 1 + h < bytes.len() && bytes[i + 1 + h] == b'#'
+                            {
+                                h += 1;
+                            }
+                            if h == hashes {
+                                i += 1 + hashes;
+                                break;
+                            }
+                        }
+                        i += 1;
+                    }
+                    continue;
+                }
+            }
+
+            // Skip single-quoted character literals (`'\\'` or `'"'`) without disturbing lifetimes.
+            if bytes[i] == b'\'' && i + 1 < bytes.len() {
+                if bytes[i + 1] == b'\\' {
+                    let mut k = i + 2;
+                    while k < bytes.len() && k < i + 6 {
+                        if bytes[k] == b'\'' {
+                            i = k + 1;
+                            break;
+                        }
+                        k += 1;
+                    }
+                    if i > k {
+                        continue;
+                    }
+                } else if let Some(ch) = cleaned[i + 1..].chars().next() {
+                    let end = i + 1 + ch.len_utf8();
+                    if end < bytes.len() && bytes[end] == b'\'' {
+                        i = end + 1;
+                        continue;
+                    }
+                }
+            }
+
+            if bytes[i] == b'"' {
+                let lit_line = line;
+                let prefix_window = cleaned[..i].trim_end();
+                let start = i + 1;
+                i += 1;
+                let mut lit = String::new();
+                while i < bytes.len() {
+                    let ch = cleaned[i..].chars().next().expect("valid utf-8");
+                    let ch_len = ch.len_utf8();
+                    if ch == '\\' && i + ch_len < bytes.len() {
+                        let esc = cleaned[i + ch_len..].chars().next().expect("valid utf-8");
+                        lit.push(esc);
+                        if esc == '\n' {
+                            line += 1;
+                        }
+                        i += ch_len + esc.len_utf8();
+                        continue;
+                    }
+                    if ch == '"' {
+                        i += 1;
+                        break;
+                    }
+                    if ch == '\n' {
+                        line += 1;
+                    }
+                    lit.push(ch);
+                    i += ch_len;
+                }
+                let _ = start;
+                literals.push((lit_line, prefix_window.to_string(), lit));
+                continue;
+            }
+
+            if bytes[i] == b'\n' {
+                line += 1;
+            }
+            i += 1;
+        }
+        literals
+    }
+
+    fn is_non_copy_attribute_literal(prefix: &str, literal: &str) -> bool {
+        if matches!(
+            literal,
+            "offline-dot" | "offline-dot offline-warn" | "anim-float-cloud"
+        ) {
+            return true;
+        }
+        const SKIP_SUFFIXES: &[&str] = &[
+            "class:",
+            "id:",
+            "style:",
+            "src:",
+            "href:",
+            "rel:",
+            "view_box:",
+            "d:",
+            "key:",
+            "aria_hidden:",
+            "r#type:",
+            "lang:",
+            "role:",
+            "aria_live:",
+            "preserve_aspect_ratio:",
+            "pattern_units:",
+            "fill:",
+            "stroke:",
+            "stroke_width:",
+            "stop_color:",
+            "offset:",
+            "include_bytes!(",
+            "with_data_directory(",
+            "use_asset_handler(",
+            "join(",
+            "starts_with(",
+            "eval(",
+        ];
+        SKIP_SUFFIXES.iter().any(|s| prefix.ends_with(s))
+    }
+
+    #[test]
+    fn frontend_ui_copy_hides_cloud_local_and_offline_labels() {
+        let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let mut files = Vec::new();
+        collect_text_files(&manifest_dir.join("src"), &mut files);
+        files.retain(|p| p.extension().and_then(|s| s.to_str()) == Some("rs"));
+        files.push(manifest_dir.join("../kural-core/src/copy.rs"));
+        assert!(!files.is_empty());
+
+        const FORBIDDEN_SUBSTRINGS: &[&str] = &[
+            "offline",
+            "cloud",
+            "local",
+            "gemini",
+            "nvidia",
+            "opencode",
+            "openrouter",
+            "onnx",
+            "sqlite",
+            "raspberry pi",
+            "ஆஃப்லைன்",
+            "இணையமில்லா",
+            "இணையம் இல்லாமல்",
+            "இணையம் இன்றி",
+            "இணையமற்ற",
+            "கிளவுட்",
+            "மேகக்கணி",
+            "லோக்கல்",
+            "உள்ளூர்",
+        ];
+
+        for file in files {
+            let raw = fs::read_to_string(&file).expect("read rust source file");
+            let cleaned = strip_test_module_and_comments(&raw);
+            for (line_no, prefix, literal) in extract_user_facing_literals(&cleaned) {
+                if is_non_copy_attribute_literal(&prefix, &literal) {
+                    continue;
+                }
+                let lower = literal.to_lowercase();
+                for term in FORBIDDEN_SUBSTRINGS {
+                    assert!(
+                        !lower.contains(term),
+                        "Forbidden UI term `{term}` found in {}:{line_no}: {literal:?}",
+                        file.display()
+                    );
+                }
+                let has_nim_word = lower
+                    .split(|c: char| !c.is_alphanumeric())
+                    .any(|tok| tok == "nim");
+                assert!(
+                    !has_nim_word,
+                    "Forbidden UI provider token `nim` found in {}:{line_no}: {literal:?}",
+                    file.display()
+                );
             }
         }
     }

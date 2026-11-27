@@ -31,7 +31,7 @@ Options:
   --arch <amd64|arm64>   Target Debian architecture (default: host arch)
   --bin-dir <DIR>        Directory containing prebuilt release binaries
   --out-dir <DIR>        Output directory for the .deb file (default: dist/packages)
-  --with-models          Include models/ under /usr/share/thiruvalluvar-ai/models if populated
+  --with-models          Include models/ under /usr/share/thiruvalluvar-ai-pro/models if populated
   --build                Run cargo build --release for target binaries before packaging
   -h, --help             Show this help message
 EOF
@@ -96,10 +96,6 @@ PKG_VERSION="${PKG_VERSION:-0.1.0}"
 if [[ -z "${BIN_DIR}" ]]; then
     if [[ "${DEB_ARCH}" == "${DEFAULT_DEB_ARCH}" ]]; then
         BIN_DIR="${CARGO_TARGET_DIR}/release"
-    elif [[ -d "${CARGO_TARGET_DIR}/aarch64-unknown-linux-gnu/release" ]]; then
-        BIN_DIR="${CARGO_TARGET_DIR}/aarch64-unknown-linux-gnu/release"
-    elif [[ -d "${ROOT_DIR}/dist/thiruvalluvar-ai-pi" ]]; then
-        BIN_DIR="${ROOT_DIR}/dist/thiruvalluvar-ai-pi"
     else
         BIN_DIR="${CARGO_TARGET_DIR}/aarch64-unknown-linux-gnu/release"
     fi
@@ -123,7 +119,7 @@ if [[ "${DO_BUILD}" -eq 1 ]]; then
                 export CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER="${CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER:-aarch64-linux-gnu-gcc}"
                 export RUSTFLAGS="${RUSTFLAGS:-} -C target-cpu=cortex-a72"
                 cargo build --release --target aarch64-unknown-linux-gnu \
-                    --bin thiruvalluvar-ai \
+                    --bin thiruvalluvar-ai-pro \
                     --bin audio_test \
                     --bin ai_cli \
                     --bin kural_cli \
@@ -141,7 +137,7 @@ if [[ "${DO_BUILD}" -eq 1 ]]; then
                 export RUSTFLAGS="${RUSTFLAGS:-} -C target-cpu=cortex-a72"
             fi
             cargo build --release \
-                --bin thiruvalluvar-ai \
+                --bin thiruvalluvar-ai-pro \
                 --bin audio_test \
                 --bin ai_cli \
                 --bin kural_cli \
@@ -151,14 +147,14 @@ if [[ "${DO_BUILD}" -eq 1 ]]; then
     fi
 fi
 
-# Locate required binaries (supports thiruvalluvar-ai or kural-app naming)
+# Locate required binaries (supports thiruvalluvar-ai-pro or kural-app naming)
 MAIN_BIN=""
-if [[ -x "${BIN_DIR}/thiruvalluvar-ai" ]]; then
-    MAIN_BIN="${BIN_DIR}/thiruvalluvar-ai"
+if [[ -x "${BIN_DIR}/thiruvalluvar-ai-pro" ]]; then
+    MAIN_BIN="${BIN_DIR}/thiruvalluvar-ai-pro"
 elif [[ -x "${BIN_DIR}/kural-app" ]]; then
     MAIN_BIN="${BIN_DIR}/kural-app"
 else
-    printf 'ERROR: missing executable "%s/thiruvalluvar-ai" (or kural-app).\n' "${BIN_DIR}" >&2
+    printf 'ERROR: missing executable "%s/thiruvalluvar-ai-pro" (or kural-app).\n' "${BIN_DIR}" >&2
     printf 'Build release binaries first or pass --build / --bin-dir <DIR>.\n' >&2
     exit 1
 fi
@@ -191,9 +187,8 @@ fi
 for req_file in \
     "${ROOT_DIR}/data/thirukkural.db" \
     "${ROOT_DIR}/packaging/linux/config.package.toml" \
-    "${ROOT_DIR}/packaging/linux/thiruvalluvar-ai.desktop" \
-    "${ROOT_DIR}/packaging/linux/thiruvalluvar-ai-kiosk.service" \
-    "${ROOT_DIR}/scripts/download_fast_models.sh"; do
+    "${ROOT_DIR}/packaging/linux/thiruvalluvar-ai-pro.desktop" \
+    "${ROOT_DIR}/packaging/linux/thiruvalluvar-ai-pro-kiosk.service"; do
     if [[ ! -f "${req_file}" ]]; then
         printf 'ERROR: missing required package asset: %s\n' "${req_file}" >&2
         exit 1
@@ -208,24 +203,22 @@ AR_WORK_DIR="${TMP_ROOT}/ar"
 mkdir -p \
     "${STAGE_DIR}/DEBIAN" \
     "${STAGE_DIR}/usr/bin" \
-    "${STAGE_DIR}/usr/share/thiruvalluvar-ai/data" \
-    "${STAGE_DIR}/usr/share/thiruvalluvar-ai/scripts" \
+    "${STAGE_DIR}/usr/share/thiruvalluvar-ai-pro/data" \
     "${STAGE_DIR}/usr/share/applications" \
     "${STAGE_DIR}/usr/share/pixmaps" \
-    "${STAGE_DIR}/usr/share/doc/thiruvalluvar-ai" \
+    "${STAGE_DIR}/usr/share/doc/thiruvalluvar-ai-pro" \
     "${STAGE_DIR}/lib/systemd/system" \
     "${AR_WORK_DIR}"
 
-install -m 0755 "${MAIN_BIN}" "${STAGE_DIR}/usr/bin/thiruvalluvar-ai"
-ln -s thiruvalluvar-ai "${STAGE_DIR}/usr/bin/kural-app"
-install -m 0755 "${AUDIO_BIN}" "${STAGE_DIR}/usr/bin/thiruvalluvar-ai-audio-test"
-install -m 0755 "${AI_CLI_BIN}" "${STAGE_DIR}/usr/bin/thiruvalluvar-ai-cli"
+install -m 0755 "${MAIN_BIN}" "${STAGE_DIR}/usr/bin/thiruvalluvar-ai-pro"
+install -m 0755 "${AUDIO_BIN}" "${STAGE_DIR}/usr/bin/thiruvalluvar-ai-pro-audio-test"
+install -m 0755 "${AI_CLI_BIN}" "${STAGE_DIR}/usr/bin/thiruvalluvar-ai-pro-cli"
 
 if [[ -x "${KURAL_CLI_BIN}" ]]; then
-    install -m 0755 "${KURAL_CLI_BIN}" "${STAGE_DIR}/usr/bin/kural-cli"
+    install -m 0755 "${KURAL_CLI_BIN}" "${STAGE_DIR}/usr/bin/thiruvalluvar-ai-pro-kural-cli"
 fi
 if [[ -x "${INDEX_EMB_BIN}" ]]; then
-    install -m 0755 "${INDEX_EMB_BIN}" "${STAGE_DIR}/usr/bin/thiruvalluvar-ai-index-embeddings"
+    install -m 0755 "${INDEX_EMB_BIN}" "${STAGE_DIR}/usr/bin/thiruvalluvar-ai-pro-index-embeddings"
 fi
 
 # Strip ELF symbols cleanly for compact package footprint
@@ -239,14 +232,13 @@ if [[ -n "${STRIP_TOOL}" ]]; then
     find "${STAGE_DIR}/usr/bin" -maxdepth 1 -type f -exec "${STRIP_TOOL}" --strip-unneeded {} + 2>/dev/null || true
 fi
 
-install -m 0644 "${ROOT_DIR}/data/thirukkural.db" "${STAGE_DIR}/usr/share/thiruvalluvar-ai/data/thirukkural.db"
-install -m 0644 "${ROOT_DIR}/packaging/linux/config.package.toml" "${STAGE_DIR}/usr/share/thiruvalluvar-ai/config.toml"
-install -m 0755 "${ROOT_DIR}/scripts/download_fast_models.sh" "${STAGE_DIR}/usr/share/thiruvalluvar-ai/scripts/download_fast_models.sh"
-install -m 0644 "${ROOT_DIR}/packaging/linux/thiruvalluvar-ai.desktop" "${STAGE_DIR}/usr/share/applications/thiruvalluvar-ai.desktop"
-install -m 0644 "${ROOT_DIR}/packaging/linux/thiruvalluvar-ai-kiosk.service" "${STAGE_DIR}/lib/systemd/system/thiruvalluvar-ai-kiosk.service"
+install -m 0644 "${ROOT_DIR}/data/thirukkural.db" "${STAGE_DIR}/usr/share/thiruvalluvar-ai-pro/data/thirukkural.db"
+install -m 0644 "${ROOT_DIR}/packaging/linux/config.package.toml" "${STAGE_DIR}/usr/share/thiruvalluvar-ai-pro/config.toml"
+install -m 0644 "${ROOT_DIR}/packaging/linux/thiruvalluvar-ai-pro.desktop" "${STAGE_DIR}/usr/share/applications/thiruvalluvar-ai-pro.desktop"
+install -m 0644 "${ROOT_DIR}/packaging/linux/thiruvalluvar-ai-pro-kiosk.service" "${STAGE_DIR}/lib/systemd/system/thiruvalluvar-ai-pro-kiosk.service"
 
 if [[ -f "${ROOT_DIR}/README.md" ]]; then
-    install -m 0644 "${ROOT_DIR}/README.md" "${STAGE_DIR}/usr/share/doc/thiruvalluvar-ai/README.md"
+    install -m 0644 "${ROOT_DIR}/README.md" "${STAGE_DIR}/usr/share/doc/thiruvalluvar-ai-pro/README.md"
 fi
 
 for sz in 32 48 64 128 256 512; do
@@ -257,23 +249,23 @@ for sz in 32 48 64 128 256 512; do
     fi
     ICON_DEST_DIR="${STAGE_DIR}/usr/share/icons/hicolor/${sz}x${sz}/apps"
     mkdir -p "${ICON_DEST_DIR}"
-    install -m 0644 "${ICON_SRC}" "${ICON_DEST_DIR}/thiruvalluvar-ai.png"
+    install -m 0644 "${ICON_SRC}" "${ICON_DEST_DIR}/thiruvalluvar-ai-pro.png"
 done
-install -m 0644 "${ROOT_DIR}/packaging/linux/icons/256x256.png" "${STAGE_DIR}/usr/share/pixmaps/thiruvalluvar-ai.png"
+install -m 0644 "${ROOT_DIR}/packaging/linux/icons/256x256.png" "${STAGE_DIR}/usr/share/pixmaps/thiruvalluvar-ai-pro.png"
 
 if [[ "${WITH_MODELS}" -eq 1 ]] && [[ -d "${ROOT_DIR}/models" ]] \
     && [[ -n "$(find "${ROOT_DIR}/models" -type f -print -quit 2>/dev/null)" ]]; then
-    mkdir -p "${STAGE_DIR}/usr/share/thiruvalluvar-ai/models"
-    cp -a "${ROOT_DIR}/models/." "${STAGE_DIR}/usr/share/thiruvalluvar-ai/models/"
-    find "${STAGE_DIR}/usr/share/thiruvalluvar-ai/models" -type d -exec chmod 0755 {} +
-    find "${STAGE_DIR}/usr/share/thiruvalluvar-ai/models" -type f -exec chmod 0644 {} +
-    log "Bundled offline models into package."
+    mkdir -p "${STAGE_DIR}/usr/share/thiruvalluvar-ai-pro/models"
+    cp -a "${ROOT_DIR}/models/." "${STAGE_DIR}/usr/share/thiruvalluvar-ai-pro/models/"
+    find "${STAGE_DIR}/usr/share/thiruvalluvar-ai-pro/models" -type d -exec chmod 0755 {} +
+    find "${STAGE_DIR}/usr/share/thiruvalluvar-ai-pro/models" -type f -exec chmod 0644 {} +
+    log "Bundled optional models into package."
 fi
 
 INSTALLED_KB="$(du -sk --exclude="${STAGE_DIR}/DEBIAN" "${STAGE_DIR}" | awk '{print $1}')"
 
 cat > "${STAGE_DIR}/DEBIAN/control" <<EOF
-Package: thiruvalluvar-ai
+Package: thiruvalluvar-ai-pro
 Version: ${PKG_VERSION}
 Section: education
 Priority: optional
@@ -283,10 +275,10 @@ Homepage: https://github.com/ashwin20051222/Thiruvaluvar-AI
 Installed-Size: ${INSTALLED_KB}
 Depends: libc6, libwebkit2gtk-4.1-0, libgtk-3-0, libasound2t64 | libasound2, espeak-ng, fonts-noto-core, fonts-noto-extra
 Recommends: alsa-utils, cage, libinput-tools
-Description: Offline bilingual Tamil and English Thirukkural companion
- Thiruvalluvar AI is a pure-Rust offline desktop and Raspberry Pi kiosk
+Description: Bilingual Tamil and English Thirukkural voice and study companion
+ Thiruvalluvar AI Pro is a pure-Rust desktop and Raspberry Pi companion
  application offering all 1,330 Thirukkural couplets with semantic search,
- bilingual commentary, age-adaptive modes, and local speech interaction.
+ bilingual commentary, age-adaptive modes, and voice interaction.
 EOF
 
 cat > "${STAGE_DIR}/DEBIAN/postinst" <<'EOF'
@@ -303,10 +295,10 @@ fi
 install_desktop_shortcut() {
     desktop_dir="$1"
     [ -d "$desktop_dir" ] || return 0
-    [ -f /usr/share/applications/thiruvalluvar-ai.desktop ] || return 0
+    [ -f /usr/share/applications/thiruvalluvar-ai-pro.desktop ] || return 0
 
-    desktop_file="${desktop_dir}/thiruvalluvar-ai.desktop"
-    cp -f /usr/share/applications/thiruvalluvar-ai.desktop "$desktop_file"
+    desktop_file="${desktop_dir}/thiruvalluvar-ai-pro.desktop"
+    cp -f /usr/share/applications/thiruvalluvar-ai-pro.desktop "$desktop_file"
     chmod +x "$desktop_file"
 
     target_uid="$(stat -c '%u' "$desktop_dir" 2>/dev/null || true)"
@@ -362,11 +354,9 @@ if [ "$1" = "configure" ]; then
         fi
     done
 
-    if [ ! -d /usr/share/thiruvalluvar-ai/models/embeddings ]; then
-        echo "Thiruvalluvar AI installed."
-        echo "To download optional offline voice & semantic models (<350 MB), run:"
-        echo "  sudo MODELS_DIR=/usr/share/thiruvalluvar-ai/models /usr/share/thiruvalluvar-ai/scripts/download_fast_models.sh"
-    fi
+    echo "Thiruvalluvar AI Pro installed (side-by-side compatible with thiruvalluvar-ai)."
+    echo "Configure API keys in ~/.config/thiruvalluvar-ai-pro/secrets.toml and test via:"
+    echo "  thiruvalluvar-ai-pro-cli cloud-test"
 fi
 EOF
 
@@ -375,8 +365,8 @@ cat > "${STAGE_DIR}/DEBIAN/prerm" <<'EOF'
 set -e
 
 if [ "$1" = "remove" ] && command -v systemctl >/dev/null 2>&1; then
-    if systemctl is-active --quiet thiruvalluvar-ai-kiosk.service 2>/dev/null; then
-        systemctl stop thiruvalluvar-ai-kiosk.service || true
+    if systemctl is-active --quiet thiruvalluvar-ai-pro-kiosk.service 2>/dev/null; then
+        systemctl stop thiruvalluvar-ai-pro-kiosk.service || true
     fi
 fi
 EOF
@@ -390,10 +380,10 @@ case "${1:-}" in
         if [ -n "${SUDO_USER:-}" ] && [ "$SUDO_USER" != "root" ]; then
             sudo_home="$(getent passwd "$SUDO_USER" 2>/dev/null | cut -d: -f6 || true)"
             [ -n "$sudo_home" ] || sudo_home="/home/${SUDO_USER}"
-            rm -f "${sudo_home}/Desktop/thiruvalluvar-ai.desktop"
+            rm -f "${sudo_home}/Desktop/thiruvalluvar-ai-pro.desktop"
         fi
         for user_home in /home/*; do
-            rm -f "${user_home}/Desktop/thiruvalluvar-ai.desktop"
+            rm -f "${user_home}/Desktop/thiruvalluvar-ai-pro.desktop"
         done
         ;;
 esac
@@ -418,7 +408,7 @@ if command -v md5sum >/dev/null 2>&1; then
 fi
 
 mkdir -p "${OUT_DIR}"
-OUT_DEB="${OUT_DIR}/thiruvalluvar-ai_${PKG_VERSION}_${DEB_ARCH}.deb"
+OUT_DEB="${OUT_DIR}/thiruvalluvar-ai-pro_${PKG_VERSION}_${DEB_ARCH}.deb"
 rm -f "${OUT_DEB}"
 
 if command -v dpkg-deb >/dev/null 2>&1; then

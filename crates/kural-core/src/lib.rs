@@ -10,7 +10,9 @@ mod models;
 mod text;
 
 pub use canonical::{CanonicalDataset, load_and_audit_canonical};
-pub use config::{AgeAiConfig, AiConfig, AppConfig, AudioConfig, PathsConfig, UiConfig};
+pub use config::{
+    AgeAiConfig, AiConfig, AppConfig, AudioConfig, CloudConfig, PathsConfig, UiConfig, mask_api_key,
+};
 pub use contract::{
     ActiveFilter, AgeDetection, AgeOutcome, AppScreen, AudioPlaybackStatus, AudioState,
     BackendCommand, BookmarkEntry, CaptureMode, CompactTabHint, CorpusCatalog, GroundedAnswer,
@@ -20,9 +22,9 @@ pub use contract::{
     step_speech_speed,
 };
 pub use copy::{
-    AGE_MODE_OPENED_ADULT, AGE_MODE_OPENED_KIDS, AGE_MODE_OPENED_YOUTH, AUTO_SPEAK_OFF_NOTICE,
-    AUTO_SPEAK_ON_NOTICE, BilingualCopy, NOTHING_TO_REPLAY_NOTICE, OOS_CHAT_REFUSAL,
-    OOS_VOICE_TTS_REFUSAL, PARIMEL_FALLBACK_NOTICE, REPLAY_AUDIO_NOTICE,
+    AGE_MODE_OPENED_ADULT, AGE_MODE_OPENED_KIDS, AGE_MODE_OPENED_YOUTH, AI_RETRY_PROMPT,
+    AUTO_SPEAK_OFF_NOTICE, AUTO_SPEAK_ON_NOTICE, BilingualCopy, NOTHING_TO_REPLAY_NOTICE,
+    OOS_CHAT_REFUSAL, OOS_VOICE_TTS_REFUSAL, PARIMEL_FALLBACK_NOTICE, REPLAY_AUDIO_NOTICE,
     REPLAY_FULL_EXCHANGE_NOTICE, REPLAY_USER_VOICE_NOTICE, VOICE_ADHIKARAM_RANGE_ERROR,
     VOICE_KURAL_RANGE_ERROR, VOICE_LOOP_OFF_NOTICE, VOICE_LOOP_ON_NOTICE,
     VOICE_LOOP_SILENCE_STOP_NOTICE, VOICE_UNCLEAR_RETRY_NOTICE, format_voice_toast, retry_copy,

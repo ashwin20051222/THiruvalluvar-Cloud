@@ -1,6 +1,6 @@
 use crate::AiError;
 use kural_audio::{AudioError, EnergyZcrVad, FRAME_SAMPLES_16K, VadBackend};
-use kural_core::{AiConfig, AudioConfig};
+use kural_core::{AiConfig, AudioConfig, CloudConfig};
 use sherpa_onnx::{SileroVadModelConfig, VadModelConfig, VoiceActivityDetector};
 use std::ffi::CString;
 use std::fmt;
@@ -72,6 +72,19 @@ impl SherpaSileroVad {
             inner,
             active_prob: compute_active_prob(threshold),
         }))
+    }
+
+    /// Load Silero VAD unless cloud mode explicitly skips local ONNX models (`enabled && skip_local_onnx`).
+    pub fn try_load_with_cloud(
+        models_dir: &Path,
+        audio_cfg: &AudioConfig,
+        ai_cfg: &AiConfig,
+        cloud_cfg: &CloudConfig,
+    ) -> Result<Option<Self>, AiError> {
+        if cloud_cfg.enabled && cloud_cfg.skip_local_onnx {
+            return Ok(None);
+        }
+        Self::try_load(models_dir, audio_cfg, ai_cfg)
     }
 
     /// Load [`SherpaSileroVad`] when available on disk, otherwise fall back cleanly to [`EnergyZcrVad`].
@@ -247,5 +260,27 @@ mod tests {
         assert!((compute_active_prob(0.50) - 0.95).abs() < 1e-6);
         assert!((compute_active_prob(0.92) - 1.0).abs() < 1e-6);
         assert!((sanitize_threshold(f32::NAN) - 0.5).abs() < 1e-6);
+    }
+
+    #[test]
+    fn cloud_skip_local_onnx_bypasses_silero_vad_loading() {
+        let dir = TempDir::new().expect("tempdir");
+        let vad_dir = dir.path().join("vad");
+        fs::create_dir_all(&vad_dir).expect("mkdir vad");
+        fs::write(vad_dir.join("silero_vad.onnx"), b"corrupt-onnx").expect("write dummy onnx");
+
+        let cloud_cfg = CloudConfig {
+            enabled: true,
+            skip_local_onnx: true,
+            ..CloudConfig::default()
+        };
+        let loaded = SherpaSileroVad::try_load_with_cloud(
+            dir.path(),
+            &AudioConfig::default(),
+            &AiConfig::default(),
+            &cloud_cfg,
+        )
+        .expect("should skip without error");
+        assert!(loaded.is_none());
     }
 }

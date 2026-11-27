@@ -82,7 +82,7 @@ if [[ "${SKIP_BUILD}" -eq 0 ]]; then
             export RUSTFLAGS="${RUSTFLAGS:-} -C target-cpu=cortex-a72"
         fi
         cargo build --release \
-            --bin thiruvalluvar-ai \
+            --bin thiruvalluvar-ai-pro \
             --bin audio_test \
             --bin ai_cli \
             --bin kural_cli \
@@ -91,7 +91,7 @@ if [[ "${SKIP_BUILD}" -eq 0 ]]; then
 fi
 
 RELEASE_DIR="${CARGO_TARGET_DIR}/release"
-for bin in thiruvalluvar-ai audio_test ai_cli kural_cli index_embeddings; do
+for bin in thiruvalluvar-ai-pro audio_test ai_cli kural_cli index_embeddings; do
     if [[ ! -x "${RELEASE_DIR}/${bin}" ]]; then
         printf 'ERROR: missing built binary: %s/%s\n' "${RELEASE_DIR}" "${bin}" >&2
         exit 1
@@ -117,12 +117,8 @@ log "Building ${HOST_DEB_ARCH} .deb package..."
 # 2. Optional arm64 .deb when running on x86_64 and prebuilt arm64 binaries are available
 if [[ "${HOST_DEB_ARCH}" == "amd64" ]]; then
     CANDIDATE_ARM64_DIR="${ARM64_BIN_DIR}"
-    if [[ -z "${CANDIDATE_ARM64_DIR}" ]] && [[ -x "${CARGO_TARGET_DIR}/aarch64-unknown-linux-gnu/release/thiruvalluvar-ai" ]]; then
+    if [[ -z "${CANDIDATE_ARM64_DIR}" ]] && [[ -x "${CARGO_TARGET_DIR}/aarch64-unknown-linux-gnu/release/thiruvalluvar-ai-pro" ]]; then
         CANDIDATE_ARM64_DIR="${CARGO_TARGET_DIR}/aarch64-unknown-linux-gnu/release"
-    elif [[ -z "${CANDIDATE_ARM64_DIR}" ]] && [[ -x "${ROOT_DIR}/dist/thiruvalluvar-ai-pi/kural-app" ]] \
-        && command -v file >/dev/null 2>&1 \
-        && file -bL "${ROOT_DIR}/dist/thiruvalluvar-ai-pi/kural-app" | grep -qi 'aarch64\|arm64'; then
-        CANDIDATE_ARM64_DIR="${ROOT_DIR}/dist/thiruvalluvar-ai-pi"
     fi
 
     if [[ -n "${CANDIDATE_ARM64_DIR}" ]]; then
@@ -154,7 +150,7 @@ fi
     cd "${ABS_OUT_DIR}"
     PKG_LIST=()
     shopt -s nullglob
-    for f in *.deb *.pkg.tar.zst; do
+    for f in thiruvalluvar-ai-pro*.deb thiruvalluvar-ai-pro*.pkg.tar.zst; do
         PKG_LIST+=("$f")
     done
     shopt -u nullglob

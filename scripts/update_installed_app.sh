@@ -7,14 +7,15 @@ REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-/tmp/kural-build}"
 export CARGO_INCREMENTAL=0
 
-INSTALLED_ROOT="/usr/share/thiruvalluvar-ai"
+INSTALLED_ROOT="/usr/share/thiruvalluvar-ai-pro"
 INSTALLED_MODELS_DIR="${INSTALLED_ROOT}/models"
 INSTALLED_TA_TTS_DIR="${INSTALLED_MODELS_DIR}/tts/ta"
 INSTALLED_EMB_DIR="${INSTALLED_MODELS_DIR}/embeddings"
 INSTALLED_DB="${INSTALLED_ROOT}/data/thirukkural.db"
-INDEX_BIN="/usr/bin/thiruvalluvar-ai-index-embeddings"
+INDEX_BIN="/usr/bin/thiruvalluvar-ai-pro-index-embeddings"
 
 SKIP_BUILD=0
+CLOUD_TEST=0
 
 usage() {
     cat <<'EOF'
@@ -22,6 +23,7 @@ Usage: scripts/update_installed_app.sh [OPTIONS]
 
 Options:
   --skip-build    Skip rebuilding packages and ai_cli; install latest built package in dist/packages/
+  --cloud-test    Run ai_cli cloud-test after installation to verify configured cloud providers
   -h, --help      Show this help message
 EOF
 }
@@ -30,6 +32,10 @@ while [[ $# -gt 0 ]]; do
     case "$1" in
         --skip-build)
             SKIP_BUILD=1
+            shift
+            ;;
+        --cloud-test)
+            CLOUD_TEST=1
             shift
             ;;
         -h|--help)
@@ -80,18 +86,18 @@ if [[ ! -d "${PKG_DIR}" ]]; then
 fi
 
 if command -v pacman >/dev/null 2>&1; then
-    PKG="$(ls -1t "${PKG_DIR}"/thiruvalluvar-ai-*.pkg.tar.zst 2>/dev/null | head -n1 || true)"
+    PKG="$(ls -1t "${PKG_DIR}"/thiruvalluvar-ai-pro-*.pkg.tar.zst 2>/dev/null | head -n1 || true)"
     if [[ -z "${PKG}" ]] || [[ ! -f "${PKG}" ]]; then
-        printf 'ERROR: no matching .pkg.tar.zst package found in %s\n' "${PKG_DIR}" >&2
+        printf 'ERROR: no matching thiruvalluvar-ai-pro .pkg.tar.zst package found in %s\n' "${PKG_DIR}" >&2
         exit 1
     fi
     log "Installing Arch Linux package: ${PKG}"
     sudo pacman -U --noconfirm "${PKG}"
 elif command -v dpkg >/dev/null 2>&1 && command -v apt-get >/dev/null 2>&1; then
     DEB_ARCH="$(dpkg --print-architecture)"
-    PKG="$(ls -1t "${PKG_DIR}"/thiruvalluvar-ai_*_"${DEB_ARCH}".deb 2>/dev/null | head -n1 || true)"
+    PKG="$(ls -1t "${PKG_DIR}"/thiruvalluvar-ai-pro_*_"${DEB_ARCH}".deb 2>/dev/null | head -n1 || true)"
     if [[ -z "${PKG}" ]] || [[ ! -f "${PKG}" ]]; then
-        printf 'ERROR: no matching %s .deb package found in %s\n' "${DEB_ARCH}" "${PKG_DIR}" >&2
+        printf 'ERROR: no matching thiruvalluvar-ai-pro %s .deb package found in %s\n' "${DEB_ARCH}" "${PKG_DIR}" >&2
         exit 1
     fi
     log "Installing Debian/Ubuntu/Raspberry Pi OS package (${DEB_ARCH}): ${PKG}"
@@ -120,9 +126,32 @@ if [[ ! -x "${AI_CLI}" ]]; then
     exit 1
 fi
 
+SECRETS_FILE="${HOME}/.config/thiruvalluvar-ai-pro/secrets.toml"
+INSTALLED_CFG="${INSTALLED_ROOT}/config.toml"
+CLOUD_ACTIVE=0
+if [[ -f "${SECRETS_FILE}" ]]; then
+    CLOUD_ACTIVE=1
+elif [[ -f "${INSTALLED_CFG}" ]] && awk '
+    /^\[cloud\]/ { in_cloud = 1; next }
+    /^\[/ { in_cloud = 0 }
+    in_cloud && /^enabled[[:space:]]*=[[:space:]]*true/ { found = 1 }
+    END { exit (found ? 0 : 1) }
+' "${INSTALLED_CFG}"; then
+    CLOUD_ACTIVE=1
+elif [[ -f "${REPO_ROOT}/config.toml" ]] && awk '
+    /^\[cloud\]/ { in_cloud = 1; next }
+    /^\[/ { in_cloud = 0 }
+    in_cloud && /^enabled[[:space:]]*=[[:space:]]*true/ { found = 1 }
+    END { exit (found ? 0 : 1) }
+' "${REPO_ROOT}/config.toml"; then
+    CLOUD_ACTIVE=1
+fi
+
 if [[ -d "${INSTALLED_TA_TTS_DIR}" ]] && [[ -n "$(find "${INSTALLED_TA_TTS_DIR}" -maxdepth 2 -name "*.onnx" -print -quit 2>/dev/null)" ]]; then
     log "Patching installed Tamil Piper ONNX metadata in ${INSTALLED_TA_TTS_DIR}..."
     sudo "${AI_CLI}" patch-piper-onnx "${INSTALLED_TA_TTS_DIR}"
+elif [[ "${CLOUD_ACTIVE}" -eq 1 ]]; then
+    log "Cloud mode active; skipping local Tamil Piper ONNX patch (no local .onnx model)."
 else
     warn "Installed Tamil TTS directory ${INSTALLED_TA_TTS_DIR} has no .onnx model; skipping patch-piper-onnx."
 fi
@@ -139,6 +168,8 @@ if [[ -f "${INSTALLED_EMB_DIR}/model.safetensors" ]] && [[ -f "${INSTALLED_DB}" 
     else
         sudo "${INDEX_BIN}" --db "${INSTALLED_DB}" --models-dir "${INSTALLED_EMB_DIR}"
     fi
+elif [[ "${CLOUD_ACTIVE}" -eq 1 ]]; then
+    log "Cloud mode active; skipping local embedding re-index (FTS5 + cloud reasoning active)."
 else
     warn "Installed embeddings (${INSTALLED_EMB_DIR}/model.safetensors) or DB (${INSTALLED_DB}) missing; skipping re-index."
 fi
@@ -146,8 +177,15 @@ fi
 if [[ -d "${INSTALLED_MODELS_DIR}" ]] && [[ -n "$(find "${INSTALLED_MODELS_DIR}" -maxdepth 3 -name "*.onnx" -print -quit 2>/dev/null)" ]]; then
     log "Running TTS verification against ${INSTALLED_MODELS_DIR}..."
     "${AI_CLI}" --tts-check --models-dir "${INSTALLED_MODELS_DIR}"
+elif [[ "${CLOUD_ACTIVE}" -eq 1 ]]; then
+    log "Cloud mode active; skipping local ONNX --tts-check."
 else
     warn "Installed models directory ${INSTALLED_MODELS_DIR} is unpopulated; skipping --tts-check."
+fi
+
+if [[ "${CLOUD_TEST}" -eq 1 ]]; then
+    log "Running cloud provider check (${AI_CLI} cloud-test)..."
+    "${AI_CLI}" cloud-test
 fi
 
 log "Installed app update complete."

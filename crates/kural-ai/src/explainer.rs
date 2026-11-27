@@ -1,4 +1,5 @@
 use std::collections::HashSet;
+use std::sync::Arc;
 use std::time::Instant;
 
 use kural_core::{
@@ -9,6 +10,7 @@ use kural_core::{
 use kural_db::{HybridRrfOutcome, KnowledgeRrfResult, KuralDb};
 
 use crate::AiError;
+use crate::cloud::{CloudRouter, strip_think_tags};
 
 const KURAL_MIN: u32 = 1;
 const KURAL_MAX: u32 = 1330;
@@ -342,17 +344,39 @@ enum AnchoredTarget {
     AdhikaramOutOfRange,
 }
 
-/// Offline, zero-hallucination 3-level Kural Explainer & 4-Point OOS Guardrail (`< 15 ms`).
+/// Offline & Cloud-Hybrid zero-hallucination 3-level Kural Explainer & 4-Point OOS Guardrail.
 #[derive(Debug, Clone)]
 pub struct SemanticExplainer {
     db: KuralDb,
     ai: AiConfig,
+    cloud: Option<Arc<CloudRouter>>,
 }
 
 impl SemanticExplainer {
-    /// Construct a new [`SemanticExplainer`] backed by read-only `KuralDb` and `AiConfig` thresholds.
+    /// Construct a new offline [`SemanticExplainer`] backed by read-only `KuralDb` and `AiConfig` thresholds.
     pub fn new(db: KuralDb, ai: AiConfig) -> Self {
-        Self { db, ai }
+        Self {
+            db,
+            ai,
+            cloud: None,
+        }
+    }
+
+    /// Construct a [`SemanticExplainer`] with an optional [`CloudRouter`] for grounded LLM synthesis.
+    pub fn new_with_cloud(db: KuralDb, ai: AiConfig, cloud: Option<Arc<CloudRouter>>) -> Self {
+        Self { db, ai, cloud }
+    }
+
+    /// Return the currently active reasoning provider (`"local"` when offline or no cloud keys).
+    #[must_use]
+    pub fn active_reasoning_provider(&self) -> String {
+        if let Some(cloud) = &self.cloud
+            && cloud.has_reasoning_provider()
+        {
+            cloud.active_reasoning_provider()
+        } else {
+            "local".to_string()
+        }
     }
 
     /// Directly explain Kural `number` (`1..=1330`) tailored for `age` and `scholar`,
@@ -386,7 +410,6 @@ impl SemanticExplainer {
         lang: Language,
         seed_kural: Option<u16>,
     ) -> Result<GroundedAnswer, AiError> {
-        let _ = lang;
         let started = Instant::now();
         let norm_query = normalize_nfc_trimmed(query);
         if norm_query.is_empty() {
@@ -400,16 +423,16 @@ impl SemanticExplainer {
             return match target {
                 AnchoredTarget::Kural(num) => {
                     let full = self.db.get_kural_full(num)?;
-                    let (answer_ta, answer_en) =
-                        compose_kural_answer(&full, age, scholar_hint, None);
-                    Ok(GroundedAnswer {
-                        answer_ta,
-                        answer_en,
-                        cited_kurals: vec![full],
-                        kb_hits: Vec::new(),
-                        out_of_scope: false,
-                        latency_ms: elapsed_ms(started),
-                    })
+                    let fallback = compose_kural_answer(&full, age, scholar_hint, None);
+                    Ok(self.finalize_grounded_answer(
+                        &norm_query,
+                        age,
+                        lang,
+                        vec![full],
+                        Vec::new(),
+                        fallback,
+                        started,
+                    ))
                 }
                 AnchoredTarget::KuralOutOfRange => Ok(GroundedAnswer {
                     answer_ta: VOICE_KURAL_RANGE_ERROR.ta.to_string(),
@@ -432,16 +455,16 @@ impl SemanticExplainer {
                         });
                     };
                     let full = self.db.get_kural_full(first.number)?;
-                    let (answer_ta, answer_en) =
-                        compose_kural_answer(&full, age, scholar_hint, Some(ad_id));
-                    Ok(GroundedAnswer {
-                        answer_ta,
-                        answer_en,
-                        cited_kurals: vec![full],
-                        kb_hits: Vec::new(),
-                        out_of_scope: false,
-                        latency_ms: elapsed_ms(started),
-                    })
+                    let fallback = compose_kural_answer(&full, age, scholar_hint, Some(ad_id));
+                    Ok(self.finalize_grounded_answer(
+                        &norm_query,
+                        age,
+                        lang,
+                        vec![full],
+                        Vec::new(),
+                        fallback,
+                        started,
+                    ))
                 }
                 AnchoredTarget::AdhikaramOutOfRange => Ok(GroundedAnswer {
                     answer_ta: VOICE_ADHIKARAM_RANGE_ERROR.ta.to_string(),
@@ -460,15 +483,16 @@ impl SemanticExplainer {
             && is_anaphoric_seed_query(&norm_query)
         {
             let full = self.db.get_kural_full(seed_num)?;
-            let (answer_ta, answer_en) = compose_kural_answer(&full, age, scholar_hint, None);
-            return Ok(GroundedAnswer {
-                answer_ta,
-                answer_en,
-                cited_kurals: vec![full],
-                kb_hits: Vec::new(),
-                out_of_scope: false,
-                latency_ms: elapsed_ms(started),
-            });
+            let fallback = compose_kural_answer(&full, age, scholar_hint, None);
+            return Ok(self.finalize_grounded_answer(
+                &norm_query,
+                age,
+                lang,
+                vec![full],
+                Vec::new(),
+                fallback,
+                started,
+            ));
         }
 
         // Point 3: Stopword-Cleaned Cosine-Filtered RRF Search.
@@ -513,6 +537,22 @@ impl SemanticExplainer {
             .collect();
 
         if !kural_confident && confident_kb.is_empty() {
+            if let Some(seed_num) = seed_kural
+                && (1..=1330).contains(&seed_num)
+                && is_seed_application_query(&norm_query)
+            {
+                let full = self.db.get_kural_full(seed_num)?;
+                let fallback = compose_kural_answer(&full, age, scholar_hint, None);
+                return Ok(self.finalize_grounded_answer(
+                    &norm_query,
+                    age,
+                    lang,
+                    vec![full],
+                    Vec::new(),
+                    fallback,
+                    started,
+                ));
+            }
             return Ok(oos_refusal(started));
         }
 
@@ -533,17 +573,58 @@ impl SemanticExplainer {
         let kb_primary = is_kb_primary(&kural_hits, &confident_kb, &cited_kurals);
         let kb_entries: Vec<KnowledgeEntry> = confident_kb.into_iter().map(|r| r.entry).collect();
 
-        let (answer_ta, answer_en) =
+        let fallback =
             compose_search_answer(&cited_kurals, &kb_entries, kb_primary, age, scholar_hint);
 
-        Ok(GroundedAnswer {
+        Ok(self.finalize_grounded_answer(
+            &norm_query,
+            age,
+            lang,
+            cited_kurals,
+            kb_entries,
+            fallback,
+            started,
+        ))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn finalize_grounded_answer(
+        &self,
+        norm_query: &str,
+        age: AgeGroup,
+        lang: Language,
+        cited_kurals: Vec<FullKural>,
+        kb_hits: Vec<KnowledgeEntry>,
+        fallback: (String, String),
+        started: Instant,
+    ) -> GroundedAnswer {
+        let (answer_ta, answer_en) = if let Some(cloud) = &self.cloud
+            && cloud.has_reasoning_provider()
+        {
+            let (sys_prompt, user_prompt) =
+                build_cloud_grounding_prompts(norm_query, age, lang, &cited_kurals, &kb_hits);
+            match cloud.generate_grounded_answer_blocking(&sys_prompt, &user_prompt) {
+                Ok(raw) => parse_bilingual_cloud_response(&raw, lang, &fallback),
+                Err(err) => {
+                    tracing::warn!(
+                        error = %err,
+                        "cloud reasoning failed; falling back to local grounded answer"
+                    );
+                    fallback
+                }
+            }
+        } else {
+            fallback
+        };
+
+        GroundedAnswer {
             answer_ta,
             answer_en,
             cited_kurals,
-            kb_hits: kb_entries,
+            kb_hits,
             out_of_scope: false,
             latency_ms: elapsed_ms(started),
-        })
+        }
     }
 
     fn evaluate_kural_confidence(
@@ -1306,6 +1387,219 @@ fn compose_search_answer(
     (ta_parts.join("\n\n"), en_parts.join("\n\n"))
 }
 
+fn is_seed_application_query(norm_query: &str) -> bool {
+    if has_arithmetic_expression(norm_query) {
+        return false;
+    }
+    let lower = norm_query.to_ascii_lowercase();
+    const OFF_TOPIC_MARKERS: &[&str] = &[
+        "python",
+        "rust",
+        "java",
+        "javascript",
+        "quicksort",
+        "algorithm",
+        "code",
+        "train",
+        "trains",
+        "joke",
+        "quantum",
+        "physics",
+        "weather",
+        "cricket",
+        "football",
+        "movie",
+        "recipe",
+        "stock",
+        "crypto",
+        "bitcoin",
+    ];
+    let tokens = tokenize_normalized(&lower);
+    if tokens
+        .iter()
+        .any(|t| OFF_TOPIC_MARKERS.contains(&t.as_str()))
+    {
+        return false;
+    }
+
+    const APPLICATION_PHRASES: &[&str] = &[
+        "life example",
+        "real life",
+        "daily life",
+        "everyday life",
+        "practical example",
+        "real-world",
+        "real world",
+        "modern life",
+        "student life",
+        "workplace",
+        "give an example",
+        "give me an example",
+        "example",
+        "apply",
+        "application",
+        "how to practice",
+        "how do i practice",
+        "scenario",
+        "situation",
+        "வாழ்க்கை உதாரணம்",
+        "வாழ்க்கையில்",
+        "உதாரணம்",
+        "எடுத்துக்காட்டு",
+        "நடைமுறை",
+        "பயன்படுத்து",
+    ];
+    APPLICATION_PHRASES.iter().any(|p| lower.contains(p))
+}
+
+fn build_cloud_grounding_prompts(
+    norm_query: &str,
+    age: AgeGroup,
+    lang: Language,
+    cited_kurals: &[FullKural],
+    kb_hits: &[KnowledgeEntry],
+) -> (String, String) {
+    let age_guidance = match age {
+        AgeGroup::Kids => {
+            "Kids (6-12): warm, simple, playful vocabulary; include a relatable short story or moral grounded in the Kural."
+        }
+        AgeGroup::Youth => {
+            "Youth (13-25): crisp, relatable, practical modern framing with one concrete action takeaway."
+        }
+        AgeGroup::Adult => {
+            "Adult / Scholar: thoughtful philosophical & ethical depth, referencing the provided scholar commentaries."
+        }
+    };
+    let preferred_lang = match lang {
+        Language::Tamil => "Tamil",
+        Language::English => "English",
+    };
+
+    let system_prompt = format!(
+        "You are Thiruvalluvar AI, a strictly grounded bilingual (Tamil & English) Thirukkural scholar.\n\
+         RULES:\n\
+         1. Answer ONLY using the verbatim Kurals, commentaries, and Knowledge Base entries supplied in the context.\n\
+         2. NEVER invent Kural numbers, Tamil couplet lines, or external historical/factual claims.\n\
+         3. Tailor the tone for {age_guidance} (User UI language: {preferred_lang}).\n\
+         4. Output BOTH sections using these exact delimiters and nothing outside them:\n\
+         [TAMIL]\n<clear grounded Tamil answer>\n[/TAMIL]\n\
+         [ENGLISH]\n<clear grounded English answer>\n[/ENGLISH]"
+    );
+
+    let mut ctx = String::new();
+    ctx.push_str(&format!("User Question: {norm_query}\n\n"));
+
+    if !cited_kurals.is_empty() {
+        ctx.push_str("VERBATIM CITED KURALS FROM SQLITE:\n");
+        for full in cited_kurals {
+            ctx.push_str(&format!(
+                "- Kural {} ({} / {} — {} / {}):\n  Tamil: {} / {}\n  Transliteration: {} / {}\n  Translation (EN): {}\n  Explanation (EN): {}\n  Mu.Va. (TA): {}\n  Solomon (TA): {}\n  Kalaignar (TA): {}\n",
+                full.kural.number,
+                full.division.name_ta,
+                full.division.name_en,
+                full.adhikaram.name_ta,
+                full.adhikaram.name_en,
+                full.kural.line1_ta,
+                full.kural.line2_ta,
+                full.kural.transliteration1,
+                full.kural.transliteration2,
+                full.kural.translation_en,
+                full.kural.explanation_en,
+                full.kural.meaning_mu_va,
+                full.kural.meaning_solomon,
+                full.kural.meaning_kalaignar,
+            ));
+            if let Some(parimel) = &full.kural.meaning_parimel {
+                ctx.push_str(&format!("  Parimelazhagar (TA): {parimel}\n"));
+            }
+            if let Some(child) = &full.child {
+                ctx.push_str(&format!(
+                    "  Kids Simple (TA): {}\n  Kids Simple (EN): {}\n  Kids Story (TA): {} — {}\n  Kids Story (EN): {} — {}\n  Moral (TA): {}\n  Moral (EN): {}\n",
+                    child.simple_meaning_ta,
+                    child.simple_meaning_en,
+                    child.story_title_ta,
+                    child.kutty_story_ta,
+                    child.story_title_en,
+                    child.kutty_story_en,
+                    child.moral_ta,
+                    child.moral_en,
+                ));
+            }
+            if let Some(youth) = &full.youth {
+                ctx.push_str(&format!(
+                    "  Youth Analysis (TA): {}\n  Youth Analysis (EN): {}\n  Action Tip (TA): {}\n  Action Tip (EN): {}\n",
+                    youth.analysis_ta,
+                    youth.analysis_en,
+                    youth.action_tip_ta,
+                    youth.action_tip_en,
+                ));
+            }
+            if let Some(adult) = &full.adult {
+                ctx.push_str(&format!(
+                    "  Adult Reflection (TA): {}\n  Adult Reflection (EN): {}\n",
+                    adult.reflection_ta, adult.reflection_en,
+                ));
+            }
+        }
+        ctx.push('\n');
+    }
+
+    if !kb_hits.is_empty() {
+        ctx.push_str("VERBATIM KNOWLEDGE BASE ENTRIES:\n");
+        for entry in kb_hits {
+            ctx.push_str(&format!(
+                "- [{}] Q(TA): {} | A(TA): {}\n  Q(EN): {} | A(EN): {}\n",
+                entry.category,
+                entry.question_ta,
+                entry.answer_ta,
+                entry.question_en,
+                entry.answer_en,
+            ));
+        }
+    }
+
+    (system_prompt, ctx)
+}
+
+fn extract_tagged_section(raw: &str, open_tag: &str, close_tag: &str) -> Option<String> {
+    let lower = raw.to_ascii_lowercase();
+    let open_lower = open_tag.to_ascii_lowercase();
+    let close_lower = close_tag.to_ascii_lowercase();
+    let start_idx = lower.find(&open_lower)?;
+    let content_start = start_idx + open_lower.len();
+    let tail_lower = &lower[content_start..];
+    let content_end = tail_lower
+        .find(&close_lower)
+        .map_or(raw.len(), |rel| content_start + rel);
+    let extracted = normalize_nfc_trimmed(&raw[content_start..content_end]);
+    if extracted.is_empty() {
+        None
+    } else {
+        Some(extracted)
+    }
+}
+
+fn parse_bilingual_cloud_response(
+    raw: &str,
+    ui_lang: Language,
+    fallback: &(String, String),
+) -> (String, String) {
+    let cleaned = normalize_nfc_trimmed(&strip_think_tags(raw));
+    let ta_opt = extract_tagged_section(&cleaned, "[TAMIL]", "[/TAMIL]");
+    let en_opt = extract_tagged_section(&cleaned, "[ENGLISH]", "[/ENGLISH]");
+
+    match (ta_opt, en_opt) {
+        (Some(ta), Some(en)) => (ta, en),
+        (Some(ta), None) => (ta, fallback.1.clone()),
+        (None, Some(en)) => (fallback.0.clone(), en),
+        (None, None) if !cleaned.is_empty() => match ui_lang {
+            Language::Tamil => (cleaned, fallback.1.clone()),
+            Language::English => (fallback.0.clone(), cleaned),
+        },
+        (None, None) => fallback.clone(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1856,5 +2150,37 @@ mod tests {
         assert!(!strong.cited_kurals.is_empty() || !strong.kb_hits.is_empty());
         let budget_ms = if cfg!(debug_assertions) { 80 } else { 20 };
         assert!(strong.latency_ms <= budget_ms);
+    }
+
+    #[test]
+    fn seed_application_life_example_allows_example_queries_and_keeps_oos_strict() {
+        let (_tmp, db_path) = open_or_compile_test_db();
+        let db = KuralDb::open(&db_path).expect("open db");
+        let explainer = SemanticExplainer::new(db, AiConfig::default());
+
+        assert_eq!(explainer.active_reasoning_provider(), "local");
+
+        for q in ["give a life example", "life example", "வாழ்க்கை உதாரணம்"] {
+            let ans = explainer
+                .ask_question(q, AgeGroup::Youth, Language::English, Some(1))
+                .expect(q);
+            assert!(!ans.out_of_scope, "expected seed life example for '{q}'");
+            assert_eq!(ans.cited_kurals.len(), 1);
+            assert_eq!(ans.cited_kurals[0].kural.number, 1);
+        }
+
+        // Off-topic/coding/arithmetic queries with seed_kural must remain strictly OOS.
+        for oos in [
+            "What is 42 * 10?",
+            "Tell me Python quicksort",
+            "Tell me a story about trains",
+            "Give a life example of quantum physics",
+        ] {
+            let ans = explainer
+                .ask_question(oos, AgeGroup::Youth, Language::English, Some(1))
+                .expect(oos);
+            assert!(ans.out_of_scope, "expected OOS for '{oos}'");
+            assert!(ans.cited_kurals.is_empty());
+        }
     }
 }

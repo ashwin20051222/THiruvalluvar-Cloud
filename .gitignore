@@ -6,4 +6,9 @@ data/user_state.db*
 **/*.db-shm
 seed_data/enriched/*.tmp
 .DS_Store
+secrets.toml
+**/secrets.toml
+.env
+.env.*
+!.env.example
 

@@ -253,7 +253,7 @@ fn SearchModal(initial_tab: SearchTab) -> Element {
                     }
                 } else {
                     p { style: "font-size:13px; color:var(--text-muted); text-align:center; padding:12px 0;",
-                        "{tr(lang, \"1 முதல் 1330 குறள்களுக்குள் தேடுங்கள்.\", \"Search across all 1,330 Kurals offline.\")}"
+                        "{tr(lang, \"1 முதல் 1330 குறள்களுக்குள் தேடுங்கள்.\", \"Search across all 1,330 Kurals.\")}"
                     }
                 }
             } else {
@@ -553,8 +553,8 @@ fn AiChatModal(seed_kural: Option<u16>) -> Element {
     rsx! {
         ModalHeader {
             title: match seed_kural {
-                Some(n) => format!("{} (#{n})", tr(lang, "வள்ளுவர் AI உரையாடல்", "Ask Valluvar AI")),
-                None => tr(lang, "வள்ளுவர் AI உரையாடல்", "Ask Valluvar AI").to_string(),
+                Some(n) => format!("{} (#{n})", tr(lang, "திருவள்ளுவர் AI", "Thiruvalluvar AI")),
+                None => tr(lang, "திருவள்ளுவர் AI", "Thiruvalluvar AI").to_string(),
             },
             badge: snap.active_replay_label.clone(),
         }

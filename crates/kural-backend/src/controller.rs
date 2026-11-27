@@ -2,22 +2,24 @@ use crate::BackendError;
 use crate::ai_worker::{AiWorkerHandle, SpeechCapabilities};
 use crate::speech_text::{build_speech_payload, resolve_effective_scholar};
 use chrono::{Days, Local};
-use kural_ai::{AgeClassifier, AiError, SemanticExplainer, SherpaSileroVad, detect_text_language};
+use kural_ai::{
+    AgeClassifier, AiError, CloudRouter, SemanticExplainer, SherpaSileroVad, detect_text_language,
+};
 use kural_audio::{
     AudioError, AudioHandle, EarconKind, MAX_VOICE_TURNS, VadBackend, compute_tts_cache_key,
     hash_tts_content,
 };
 use kural_core::{
-    AGE_MODE_OPENED_ADULT, AGE_MODE_OPENED_KIDS, AGE_MODE_OPENED_YOUTH, AUTO_SPEAK_OFF_NOTICE,
-    AUTO_SPEAK_ON_NOTICE, ActiveFilter, AgeDetection, AgeGroup, AgeOutcome, AppConfig, AppScreen,
-    AudioPlaybackStatus, AudioState, BackendCommand, CaptureMode, CorpusCatalog, GroundedAnswer,
-    KuralSummary, ModalKind, NOTHING_TO_REPLAY_NOTICE, OOS_VOICE_TTS_REFUSAL,
-    PARIMEL_FALLBACK_NOTICE, REPLAY_AUDIO_NOTICE, REPLAY_FULL_EXCHANGE_NOTICE,
-    REPLAY_USER_VOICE_NOTICE, RetryReason, Scholar, SystemHealth, UiSnapshot, UiTransientEvent,
-    VOICE_ADHIKARAM_RANGE_ERROR, VOICE_KURAL_RANGE_ERROR, VOICE_LOOP_OFF_NOTICE,
-    VOICE_LOOP_ON_NOTICE, VOICE_LOOP_SILENCE_STOP_NOTICE, VOICE_UNCLEAR_RETRY_NOTICE,
-    VoiceReplayMode, VoiceTurnSummary, effective_tts_speed, normalize_nfc_trimmed, retry_copy,
-    snap_speech_speed,
+    AGE_MODE_OPENED_ADULT, AGE_MODE_OPENED_KIDS, AGE_MODE_OPENED_YOUTH, AI_RETRY_PROMPT,
+    AUTO_SPEAK_OFF_NOTICE, AUTO_SPEAK_ON_NOTICE, ActiveFilter, AgeDetection, AgeGroup, AgeOutcome,
+    AppConfig, AppScreen, AudioPlaybackStatus, AudioState, BackendCommand, CaptureMode,
+    CorpusCatalog, GroundedAnswer, KuralSummary, ModalKind, NOTHING_TO_REPLAY_NOTICE,
+    OOS_VOICE_TTS_REFUSAL, PARIMEL_FALLBACK_NOTICE, REPLAY_AUDIO_NOTICE,
+    REPLAY_FULL_EXCHANGE_NOTICE, REPLAY_USER_VOICE_NOTICE, RetryReason, Scholar, SystemHealth,
+    UiSnapshot, UiTransientEvent, VOICE_ADHIKARAM_RANGE_ERROR, VOICE_KURAL_RANGE_ERROR,
+    VOICE_LOOP_OFF_NOTICE, VOICE_LOOP_ON_NOTICE, VOICE_LOOP_SILENCE_STOP_NOTICE,
+    VOICE_UNCLEAR_RETRY_NOTICE, VoiceReplayMode, VoiceTurnSummary, effective_tts_speed,
+    normalize_nfc_trimmed, retry_copy, snap_speech_speed,
 };
 use kural_db::{KuralDb, UserStateStore};
 use kural_voice_cmd::{
@@ -211,8 +213,12 @@ impl BackendHandle {
         crate::init_tracing();
         config.validate()?;
 
-        let corpus =
-            KuralDb::open_with_models_dir(&config.paths.kural_db, &config.paths.models_dir)?;
+        let skip_local_onnx = config.cloud.enabled && config.cloud.skip_local_onnx;
+        let corpus = if skip_local_onnx {
+            KuralDb::open(&config.paths.kural_db)?
+        } else {
+            KuralDb::open_with_models_dir(&config.paths.kural_db, &config.paths.models_dir)?
+        };
         let catalog = corpus.get_catalog()?;
         let user_state =
             UserStateStore::open(&config.paths.user_state_db, config.audio.master_volume)?;
@@ -227,31 +233,51 @@ impl BackendHandle {
         let pool = default_pool_or_fallback(&corpus, AppScreen::Start, current_kural.kural.number)?;
         let pool_idx = find_kural_idx(&pool, current_kural.kural.number);
 
-        let vad_impl: Option<Box<dyn VadBackend>> =
-            match SherpaSileroVad::try_load(&config.paths.models_dir, &config.audio, &config.ai) {
-                Ok(Some(v)) => Some(Box::new(v)),
-                Ok(None) | Err(_) => None,
-            };
+        let cloud_router = if config.cloud.enabled {
+            Some(Arc::new(CloudRouter::new(config.cloud.clone())))
+        } else {
+            None
+        };
+
+        let vad_impl: Option<Box<dyn VadBackend>> = match SherpaSileroVad::try_load_with_cloud(
+            &config.paths.models_dir,
+            &config.audio,
+            &config.ai,
+            &config.cloud,
+        ) {
+            Ok(Some(v)) => Some(Box::new(v)),
+            Ok(None) | Err(_) => None,
+        };
         let vad_loaded = vad_impl.is_some();
 
-        let (ai_worker, speech_caps) =
-            AiWorkerHandle::spawn(&config.paths.models_dir, prefs.lang, &config.ai)?;
+        let (ai_worker, speech_caps) = AiWorkerHandle::spawn_with_cloud(
+            &config.paths.models_dir,
+            prefs.lang,
+            &config.ai,
+            Some(&config.cloud),
+            cloud_router.clone(),
+        )?;
         let audio = AudioHandle::spawn(&config.audio, vad_impl, config.ai.tts_cache_max_bytes);
         let age_classifier = Arc::new(AgeClassifier::new(config.age_ai.clone()));
-        let explainer = Arc::new(SemanticExplainer::new(corpus.clone(), config.ai.clone()));
+        let explainer = Arc::new(SemanticExplainer::new_with_cloud(
+            corpus.clone(),
+            config.ai.clone(),
+            cloud_router.clone(),
+        ));
 
         let requested_scholar = Scholar::MuVa;
         let effective_scholar = resolve_effective_scholar(&current_kural, requested_scholar);
+        let suppress_local_onnx_degraded = skip_local_onnx && config.cloud.has_any_reasoning_key();
         let embeddings_loaded = corpus.embeddings_loaded();
         let mut degraded_parts: Vec<&'static str> = Vec::new();
-        if !embeddings_loaded {
+        if !embeddings_loaded && !suppress_local_onnx_degraded {
             degraded_parts.push("semantic embeddings (lexical FTS5 fallback)");
         }
-        if !vad_loaded {
+        if !vad_loaded && !suppress_local_onnx_degraded {
             degraded_parts.push("Silero VAD (RMS energy fallback)");
         }
         if !speech_caps.active_stt_loaded {
-            degraded_parts.push("offline STT model");
+            degraded_parts.push("speech recognition model");
         }
         if !speech_caps.tts_neural_loaded {
             if speech_caps.active_tts_loaded {
@@ -271,6 +297,10 @@ impl BackendHandle {
             Some(reason)
         };
 
+        let configured_key_counts = cloud_router.as_ref().map_or_else(
+            || config.cloud.configured_key_counts_summary(),
+            |router| router.configured_key_counts(),
+        );
         let system_health = SystemHealth {
             db_ok: true,
             user_state_ok: true,
@@ -280,6 +310,11 @@ impl BackendHandle {
             active_stt_loaded: speech_caps.active_stt_loaded,
             active_tts_loaded: speech_caps.active_tts_loaded,
             degraded_reason: degraded_reason.clone(),
+            cloud_enabled: config.cloud.enabled,
+            active_reasoning_provider: explainer.active_reasoning_provider(),
+            active_stt_provider: speech_caps.active_stt_provider.clone(),
+            active_tts_provider: speech_caps.active_tts_provider.clone(),
+            configured_key_counts,
         };
 
         let initial_snapshot = Arc::new(UiSnapshot {
@@ -311,9 +346,10 @@ impl BackendHandle {
         let (snapshot_tx, snapshot_rx) = watch::channel(initial_snapshot.clone());
         let (event_tx, event_rx) = mpsc::channel(EVENT_QUEUE_CAP);
         if let Some(reason) = degraded_reason.as_ref() {
+            tracing::info!(degraded_reason = %reason, "Starting with optional models unavailable");
             let _ = event_tx.try_send(UiTransientEvent::InfoToast {
-                message_ta: format!("மாற்று முறையில் இயங்குகிறது ({reason})."),
-                message_en: format!("Running in fallback mode ({reason})."),
+                message_ta: "திருவள்ளுவர் AI தயார்.".to_string(),
+                message_en: "Running in fallback mode — Thiruvalluvar AI is ready.".to_string(),
             });
         }
         let (cmd_tx, cmd_rx) = mpsc::channel(CMD_QUEUE_CAP);
@@ -572,6 +608,8 @@ impl BackendController {
     fn apply_speech_caps(&mut self, caps: SpeechCapabilities) {
         self.state.system_health.active_stt_loaded = caps.active_stt_loaded;
         self.state.system_health.active_tts_loaded = caps.active_tts_loaded;
+        self.state.system_health.active_stt_provider = caps.active_stt_provider;
+        self.state.system_health.active_tts_provider = caps.active_tts_provider;
         self.active_tts_model_fingerprint = caps.tts_model_fingerprint;
     }
 
@@ -1071,6 +1109,8 @@ impl BackendController {
                 if session_id != self.voice_session_id || nav_epoch != self.nav_epoch {
                     return;
                 }
+                self.state.system_health.active_reasoning_provider =
+                    self.explainer.active_reasoning_provider();
                 match result {
                     Ok(ans) => {
                         let oos = ans.out_of_scope;
@@ -1123,8 +1163,8 @@ impl BackendController {
                     Err(err) => {
                         if self.state.voice_to_voice_loop {
                             self.disarm_voice_loop();
-                            self.publish_snapshot();
                         }
+                        self.publish_snapshot();
                         self.emit_event(UiTransientEvent::ErrorToast {
                             message_ta: err.ta,
                             message_en: err.en,
@@ -1140,6 +1180,8 @@ impl BackendController {
                 if ai_epoch != self.ai_epoch {
                     return;
                 }
+                self.state.system_health.active_reasoning_provider =
+                    self.explainer.active_reasoning_provider();
                 match result {
                     Ok(ans) => {
                         self.last_ai_answer = Some(ans.clone());
@@ -1200,10 +1242,13 @@ impl BackendController {
                             self.state.can_replay_tts = false;
                             self.state.playback_status = AudioPlaybackStatus::FallbackReady;
                             self.publish_snapshot();
+                        } else {
+                            self.publish_snapshot();
                         }
                         self.emit_event(UiTransientEvent::AiAnswerReady(ans));
                     }
                     Err(err) => {
+                        self.publish_snapshot();
                         self.emit_event(UiTransientEvent::ErrorToast {
                             message_ta: err.ta,
                             message_en: err.en,
@@ -1640,6 +1685,7 @@ impl BackendController {
         {
             return;
         }
+        let has_caps = data.caps.is_some();
         if let Some(c) = data.caps {
             self.apply_speech_caps(c);
         }
@@ -1648,7 +1694,7 @@ impl BackendController {
         let Some(target_age) =
             resolve_start_voice_age_route(&data.outcome, data.transcript.as_deref())
         else {
-            if data.caps.is_some() {
+            if has_caps {
                 self.publish_snapshot();
             }
             if !data.auto_triggered {
@@ -1791,6 +1837,7 @@ impl BackendController {
                     return;
                 }
                 Err(e) => {
+                    tracing::warn!(error = %e, "Voice capture error during command capture");
                     let _ = internal_tx
                         .send(InternalMsg::VoiceCmdTranscribed {
                             session_id,
@@ -1799,8 +1846,8 @@ impl BackendController {
                             is_timeout: false,
                             captured_user_16k: None,
                             transcript: Err(BilingualMsg {
-                                ta: format!("குரல் உணர்வில் பிழை: {e}"),
-                                en: format!("Voice recognition error: {e}"),
+                                ta: "தயவுசெய்து மீண்டும் பேசவும்.".to_string(),
+                                en: "Please try speaking again.".to_string(),
                             }),
                             caps: None,
                         })
@@ -1871,6 +1918,7 @@ impl BackendController {
                         .await;
                 }
                 Err(err) => {
+                    tracing::warn!(error = %err, "Voice recognition error");
                     let _ = internal_tx
                         .send(InternalMsg::VoiceCmdTranscribed {
                             session_id,
@@ -1879,8 +1927,8 @@ impl BackendController {
                             is_timeout: false,
                             captured_user_16k: None,
                             transcript: Err(BilingualMsg {
-                                ta: format!("குரல் உணர்வில் பிழை: {err}"),
-                                en: format!("Voice recognition error: {err}"),
+                                ta: "தயவுசெய்து மீண்டும் பேசவும்.".to_string(),
+                                en: "Please try speaking again.".to_string(),
                             }),
                             caps: None,
                         })
@@ -2085,6 +2133,14 @@ impl BackendController {
         );
     }
 
+    fn effective_ai_inference_timeout(&self) -> Duration {
+        let mut timeout_ms = self.config.ai.inference_timeout_ms;
+        if self.config.cloud.enabled && self.config.cloud.has_any_reasoning_key() {
+            timeout_ms = timeout_ms.max(self.config.cloud.request_timeout_ms.saturating_mul(2));
+        }
+        Duration::from_millis(timeout_ms)
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn run_voice_ai_question(
         &mut self,
@@ -2100,7 +2156,7 @@ impl BackendController {
         let age = active_age_for_screen(self.state.screen, self.state.prefs.default_age);
         let audio = self.audio.clone();
         let internal_tx = self.internal_tx.clone();
-        let inference_timeout = Duration::from_millis(self.config.ai.inference_timeout_ms);
+        let inference_timeout = self.effective_ai_inference_timeout();
         tokio::spawn(async move {
             if let (Some(tid), Some(pcm)) = (turn_id, captured_user_16k) {
                 let _ = audio.record_voice_turn_user(tid, pcm).await;
@@ -2114,14 +2170,20 @@ impl BackendController {
             .await
             {
                 Ok(Ok(Ok(ans))) => Ok(ans),
-                Ok(Ok(Err(e))) => Err(BilingualMsg {
-                    ta: format!("AI பதில் பிழை: {e}"),
-                    en: format!("AI answer error: {e}"),
-                }),
-                Ok(Err(join_err)) => Err(BilingualMsg {
-                    ta: format!("AI பதில் பிழை: {join_err}"),
-                    en: format!("AI answer error: {join_err}"),
-                }),
+                Ok(Ok(Err(e))) => {
+                    tracing::warn!(error = %e, "Voice AI question error");
+                    Err(BilingualMsg {
+                        ta: AI_RETRY_PROMPT.ta.to_string(),
+                        en: AI_RETRY_PROMPT.en.to_string(),
+                    })
+                }
+                Ok(Err(join_err)) => {
+                    tracing::warn!(error = %join_err, "Voice AI task panicked/cancelled");
+                    Err(BilingualMsg {
+                        ta: AI_RETRY_PROMPT.ta.to_string(),
+                        en: AI_RETRY_PROMPT.en.to_string(),
+                    })
+                }
                 Err(_) => {
                     let timeout_ms = inference_timeout.as_millis() as u64;
                     tracing::warn!(timeout_ms, "Voice AI question inference timed out");
@@ -2149,7 +2211,7 @@ impl BackendController {
         let age = active_age_for_screen(self.state.screen, self.state.prefs.default_age);
         let lang = self.state.prefs.lang;
         let internal_tx = self.internal_tx.clone();
-        let inference_timeout = Duration::from_millis(self.config.ai.inference_timeout_ms);
+        let inference_timeout = self.effective_ai_inference_timeout();
         tokio::spawn(async move {
             let res = match tokio::time::timeout(
                 inference_timeout,
@@ -2160,14 +2222,20 @@ impl BackendController {
             .await
             {
                 Ok(Ok(Ok(ans))) => Ok(ans),
-                Ok(Ok(Err(e))) => Err(BilingualMsg {
-                    ta: format!("AI தேடல் பிழை: {e}"),
-                    en: format!("AI query failed: {e}"),
-                }),
-                Ok(Err(join_err)) => Err(BilingualMsg {
-                    ta: format!("AI தேடல் பிழை: {join_err}"),
-                    en: format!("AI query failed: {join_err}"),
-                }),
+                Ok(Ok(Err(e))) => {
+                    tracing::warn!(error = %e, "Text AI question error");
+                    Err(BilingualMsg {
+                        ta: AI_RETRY_PROMPT.ta.to_string(),
+                        en: AI_RETRY_PROMPT.en.to_string(),
+                    })
+                }
+                Ok(Err(join_err)) => {
+                    tracing::warn!(error = %join_err, "Text AI task panicked/cancelled");
+                    Err(BilingualMsg {
+                        ta: AI_RETRY_PROMPT.ta.to_string(),
+                        en: AI_RETRY_PROMPT.en.to_string(),
+                    })
+                }
                 Err(_) => {
                     let timeout_ms = inference_timeout.as_millis() as u64;
                     tracing::warn!(timeout_ms, "Text AI question inference timed out");
@@ -2563,6 +2631,7 @@ impl BackendController {
         let tts_epoch = self.tts_epoch;
         let nav_epoch = self.nav_epoch;
         let kural_number = self.state.current_kural.kural.number;
+        let age = active_age_for_screen(self.state.screen, self.state.prefs.default_age);
         let speed = effective_tts_speed(self.state.prefs.speech_speed, self.state.screen);
         let speed_pct = (snap_speech_speed(speed) * 100.0).round() as u32;
         let content = chunks.join("\n");
@@ -2605,8 +2674,14 @@ impl BackendController {
             } else if matches!(hit, Err(AudioError::Cancelled)) {
                 (false, false, None)
             } else {
-                let synth_fut =
-                    ai_worker.speak_collecting(chunks, lang, speed, worker_cancel, pcm_tx);
+                let synth_fut = ai_worker.speak_collecting_with_age(
+                    chunks,
+                    lang,
+                    age,
+                    speed,
+                    worker_cancel,
+                    pcm_tx,
+                );
                 let play_fut = audio.play_pcm_stream(pcm_rx, None);
                 let (synth_res, play_res) = tokio::join!(synth_fut, play_fut);
 
@@ -2658,14 +2733,18 @@ impl BackendController {
                     (Ok(()), Err(AiError::Timeout { timeout_ms, .. })) => {
                         (false, false, Some(tts_timeout_msg(timeout_ms)))
                     }
-                    (Ok(()), Err(e)) => (
-                        false,
-                        false,
-                        Some(BilingualMsg {
-                            ta: format!("ஒலி இயக்கப் பிழை: {e}"),
-                            en: format!("Audio playback error: {e}"),
-                        }),
-                    ),
+                    (Ok(()), Err(e)) => {
+                        tracing::warn!(error = %e, "Speech synthesis error");
+                        (
+                            false,
+                            false,
+                            Some(BilingualMsg {
+                                ta: "ஒலியை இப்போது இயக்க முடியவில்லை. தயவுசெய்து மீண்டும் முயற்சிக்கவும்."
+                                    .to_string(),
+                                en: "Audio is unavailable right now. Please try again.".to_string(),
+                            }),
+                        )
+                    }
                 }
             };
 
@@ -3039,6 +3118,11 @@ mod tests {
         let mut cfg = AppConfig::load(None).expect("load workspace default config");
         cfg.paths.user_state_db = tmp.path().join("user_state.db");
         cfg.paths.models_dir = tmp.path().join("empty_models");
+        cfg.cloud.enabled = false;
+        cfg.cloud.nvidia_nim_api_keys.clear();
+        cfg.cloud.gemini_api_keys.clear();
+        cfg.cloud.opencode_api_keys.clear();
+        cfg.cloud.openrouter_api_keys.clear();
         cfg
     }
 
@@ -3409,8 +3493,14 @@ mod tests {
             user_state.load_snapshot_state(&corpus).expect("load state");
         let current_kural = corpus.get_kural_full(1).expect("kural 1");
         let pool = default_pool_or_fallback(&corpus, AppScreen::Start, 1).expect("pool");
-        let (ai_worker, speech_caps) =
-            AiWorkerHandle::spawn(&cfg.paths.models_dir, prefs.lang, &cfg.ai).expect("ai worker");
+        let (ai_worker, speech_caps) = AiWorkerHandle::spawn_with_cloud(
+            &cfg.paths.models_dir,
+            prefs.lang,
+            &cfg.ai,
+            None,
+            None,
+        )
+        .expect("ai worker");
         let audio = AudioHandle::spawn(&cfg.audio, None, cfg.ai.tts_cache_max_bytes);
         let age_classifier = Arc::new(AgeClassifier::new(cfg.age_ai.clone()));
         let explainer = Arc::new(SemanticExplainer::new(corpus.clone(), cfg.ai.clone()));
@@ -3448,6 +3538,11 @@ mod tests {
                 active_stt_loaded: speech_caps.active_stt_loaded,
                 active_tts_loaded: speech_caps.active_tts_loaded,
                 degraded_reason: None,
+                cloud_enabled: cfg.cloud.enabled,
+                active_reasoning_provider: explainer.active_reasoning_provider(),
+                active_stt_provider: speech_caps.active_stt_provider.clone(),
+                active_tts_provider: speech_caps.active_tts_provider.clone(),
+                configured_key_counts: cfg.cloud.configured_key_counts_summary(),
             },
         });
         let (snapshot_tx, snapshot_rx) = watch::channel(initial_snapshot.clone());
@@ -4552,5 +4647,71 @@ mod tests {
             ai_worker.shutdown();
             audio.shutdown();
         });
+    }
+
+    #[test]
+    fn cloud_skip_local_onnx_boots_cleanly_with_energy_vad_and_health_fields() {
+        use kural_audio::{EnergyZcrVad, FRAME_SAMPLES_16K, TtsPcmCache};
+
+        let tmp = TempDir::new().expect("tempdir");
+        let mut cfg = test_config(&tmp);
+        cfg.cloud.enabled = true;
+        cfg.cloud.skip_local_onnx = true;
+        cfg.cloud.nvidia_nim_api_keys = vec!["test-nim-key-placeholder".to_string()];
+
+        let handle = BackendHandle::start(cfg).expect("BackendHandle::start in cloud mode");
+        let snap0 = handle.current_snapshot();
+
+        assert!(snap0.system_health.db_ok);
+        assert!(snap0.system_health.user_state_ok);
+        assert!(snap0.system_health.cloud_enabled);
+        assert!(!snap0.system_health.embeddings_loaded);
+        assert!(!snap0.system_health.vad_loaded);
+        assert!(!snap0.system_health.configured_key_counts.is_empty());
+        assert!(!snap0.system_health.active_reasoning_provider.is_empty());
+        assert!(!snap0.system_health.active_stt_provider.is_empty());
+        assert!(!snap0.system_health.active_tts_provider.is_empty());
+        if let Some(reason) = &snap0.system_health.degraded_reason {
+            assert!(
+                !reason.contains("semantic embeddings"),
+                "skip_local_onnx must not report skipped embeddings as degraded: {reason}"
+            );
+            assert!(
+                !reason.contains("Silero VAD"),
+                "skip_local_onnx must not report skipped Silero VAD as degraded: {reason}"
+            );
+        }
+
+        // Verify EnergyZcrVad fallback operates cleanly without ONNX models.
+        let mut energy_vad = EnergyZcrVad::default();
+        let silence = vec![0.0_f32; FRAME_SAMPLES_16K];
+        assert_eq!(energy_vad.speech_probability(&silence).unwrap(), 0.0);
+
+        // Preserve OpenKural(128) routing & TtsPcmCache state cleanly.
+        handle.dispatch(BackendCommand::SetAutoSpeakText(false));
+        handle.dispatch(BackendCommand::SelectAge(AgeGroup::Adult));
+        handle.dispatch(BackendCommand::OpenKural(128));
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline {
+            let s = handle.current_snapshot();
+            if s.screen == AppScreen::Adult && s.current_kural.kural.number == 128 {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let snap_128 = handle.current_snapshot();
+        assert_eq!(snap_128.screen, AppScreen::Adult);
+        assert_eq!(snap_128.current_kural.kural.number, 128);
+        assert!(!snap_128.has_replay_clip);
+
+        let mut cache = TtsPcmCache::new(4, 4096);
+        let key = compute_tts_cache_key(hash_tts_content("kural-128"), 1, 32, 1);
+        cache.insert_completed_u64(key, vec![100_i16, -100_i16, 50_i16], 22_050, 1.0);
+        let (cached, speed) = cache.get_cached_u64(key).expect("cached PCM entry");
+        assert_eq!(cached.samples, vec![100_i16, -100_i16, 50_i16]);
+        assert_eq!(cached.sample_rate_hz, 22_050);
+        assert!((speed - 1.0).abs() < f32::EPSILON);
+
+        handle.shutdown();
     }
 }

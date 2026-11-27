@@ -1,0 +1,16 @@
+[Desktop Entry]
+Version=1.0
+Type=Application
+Name=Thiruvalluvar AI Pro
+Name[ta]=திருவள்ளுவர் AI Pro
+GenericName=Bilingual Thirukkural Voice & Study Companion
+GenericName[ta]=இருமொழி திருக்குறள் குரல் மற்றும் ஆய்வுத் தளம்
+Comment=Bilingual Tamil & English Thirukkural voice and study companion
+Comment[ta]=தமிழ் மற்றும் ஆங்கில திருக்குறள் குரல் மற்றும் ஆய்வுத் தளம்
+Exec=thiruvalluvar-ai-pro
+Icon=thiruvalluvar-ai-pro
+Terminal=false
+Categories=Education;Literature;AudioVideo;
+Keywords=Thirukkural;Tamil;Thiruvalluvar;AI;Voice;Education;
+StartupNotify=true
+StartupWMClass=thiruvalluvar-ai-pro

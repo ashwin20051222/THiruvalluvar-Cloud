@@ -1,6 +1,6 @@
-use kural_ai::{AiError, SpeechEngine};
+use kural_ai::{AiError, CloudRouter, SpeechEngine};
 use kural_audio::PcmChunk;
-use kural_core::{AiConfig, Language};
+use kural_core::{AgeGroup, AiConfig, CloudConfig, Language};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc as std_mpsc;
@@ -10,20 +10,24 @@ use std::time::Duration;
 use tokio::sync::{mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub struct SpeechCapabilities {
     pub active_stt_loaded: bool,
     pub active_tts_loaded: bool,
     pub tts_neural_loaded: bool,
     pub tts_model_fingerprint: u64,
+    pub active_stt_provider: String,
+    pub active_tts_provider: String,
 }
 
 fn snapshot_caps(engine: &SpeechEngine) -> SpeechCapabilities {
     SpeechCapabilities {
         active_stt_loaded: engine.stt_loaded(),
         active_tts_loaded: engine.tts_loaded(),
-        tts_neural_loaded: engine.tts_backend_name() == "sherpa-vits",
+        tts_neural_loaded: matches!(engine.tts_backend_name(), "cloud-gemini-tts" | "sherpa-vits"),
         tts_model_fingerprint: engine.active_tts_model_fingerprint(),
+        active_stt_provider: engine.active_stt_provider(),
+        active_tts_provider: engine.active_tts_provider(),
     }
 }
 
@@ -49,6 +53,7 @@ enum WorkerCmd {
     Speak {
         chunks: Vec<String>,
         lang: Language,
+        age: AgeGroup,
         speed: f32,
         cancel: CancellationToken,
         pcm_tx: mpsc::Sender<PcmChunk>,
@@ -70,11 +75,13 @@ pub struct AiWorkerHandle {
 }
 
 impl AiWorkerHandle {
-    /// Spawn `"kural-ai-worker"` and load the initial language STT/TTS pair synchronously.
-    pub fn spawn(
+    /// Spawn `"kural-ai-worker"` with optional cloud router and cloud timeout scaling.
+    pub fn spawn_with_cloud(
         models_dir: &Path,
         initial_lang: Language,
         ai_cfg: &AiConfig,
+        cloud_cfg: Option<&CloudConfig>,
+        cloud_router: Option<Arc<CloudRouter>>,
     ) -> Result<(Self, SpeechCapabilities), AiError> {
         let (tx, rx) = std_mpsc::sync_channel::<WorkerCmd>(16);
         let (ready_tx, ready_rx) = std_mpsc::sync_channel::<Result<SpeechCapabilities, AiError>>(1);
@@ -84,20 +91,34 @@ impl AiWorkerHandle {
         let worker_ensure_seq = Arc::clone(&ensure_lang_seq);
         let dir = models_dir.to_path_buf();
         let cfg = ai_cfg.clone();
-        let stt_timeout = Duration::from_millis(ai_cfg.stt_timeout_ms);
-        let tts_timeout = Duration::from_millis(ai_cfg.tts_timeout_ms);
+
+        let mut stt_timeout_ms = ai_cfg.stt_timeout_ms;
+        let mut tts_timeout_ms = ai_cfg.tts_timeout_ms;
+        if let Some(cc) = cloud_cfg
+            && cc.enabled
+        {
+            if cc.has_stt_key() {
+                stt_timeout_ms = stt_timeout_ms.max(cc.request_timeout_ms.saturating_mul(2));
+            }
+            if cc.has_tts_key() {
+                tts_timeout_ms = tts_timeout_ms.max(cc.request_timeout_ms.saturating_mul(2));
+            }
+        }
+        let stt_timeout = Duration::from_millis(stt_timeout_ms);
+        let tts_timeout = Duration::from_millis(tts_timeout_ms);
         let inference_timeout = Duration::from_millis(ai_cfg.inference_timeout_ms);
 
         let join = thread::Builder::new()
             .name("kural-ai-worker".to_string())
             .spawn(move || {
-                let mut engine = match SpeechEngine::new(&dir, initial_lang, &cfg) {
-                    Ok(e) => e,
-                    Err(err) => {
-                        let _ = ready_tx.send(Err(err));
-                        return;
-                    }
-                };
+                let mut engine =
+                    match SpeechEngine::new_with_cloud(&dir, initial_lang, &cfg, cloud_router) {
+                        Ok(e) => e,
+                        Err(err) => {
+                            let _ = ready_tx.send(Err(err));
+                            return;
+                        }
+                    };
                 let caps = snapshot_caps(&engine);
                 if ready_tx.send(Ok(caps)).is_err() {
                     return;
@@ -157,19 +178,21 @@ impl AiWorkerHandle {
                         WorkerCmd::Speak {
                             chunks,
                             lang,
+                            age,
                             speed,
                             cancel,
                             pcm_tx,
                             reply,
                         } => {
                             let refs: Vec<&str> = chunks.iter().map(String::as_str).collect();
-                            let synth_res = engine.synthesize_streaming_collecting_timed(
-                                &refs, lang, speed, &cancel, &pcm_tx,
+                            let synth_res = engine.synthesize_streaming_collecting_timed_with_age(
+                                &refs, lang, age, speed, &cancel, &pcm_tx,
                             );
                             let caps = snapshot_caps(&engine);
                             let mapped = synth_res.map(|(collected, metrics)| {
                                 tracing::debug!(
                                     %lang,
+                                    ?age,
                                     tts_first_chunk_ms = metrics.first_chunk_ms,
                                     tts_total_ms = metrics.total_ms,
                                     "ai_worker TTS synthesis finished"
@@ -298,10 +321,11 @@ impl AiWorkerHandle {
             })?
     }
 
-    pub async fn speak_collecting(
+    pub async fn speak_collecting_with_age(
         &self,
         chunks: Vec<String>,
         lang: Language,
+        age: AgeGroup,
         speed: f32,
         cancel: CancellationToken,
         pcm_tx: mpsc::Sender<PcmChunk>,
@@ -315,6 +339,7 @@ impl AiWorkerHandle {
                 tx.send(WorkerCmd::Speak {
                     chunks,
                     lang,
+                    age,
                     speed,
                     cancel,
                     pcm_tx,

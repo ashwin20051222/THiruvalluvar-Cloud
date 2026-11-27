@@ -76,7 +76,7 @@ pub fn TopHeader() -> Element {
                     span {
                         class: "pi-only {offline_cls}",
                         role: "status",
-                        title: tr(lang, "இணையம் இன்றி இயங்குகிறது", "Working offline"),
+                        title: tr(lang, "1,330 குறள்கள் தயார்", "1,330 Kurals Ready"),
                     }
                 } else {
                     div { class: "{brand_pill_cls}",
@@ -88,7 +88,7 @@ pub fn TopHeader() -> Element {
                         span {
                             class: "{offline_cls}",
                             role: "status",
-                            title: tr(lang, "இணையம் இன்றி இயங்குகிறது", "Offline Ready"),
+                            title: tr(lang, "1,330 குறள்கள் தயார்", "1,330 Kurals Ready"),
                         }
                         span { class: "truncate font-bold",
                             match (screen, lang) {

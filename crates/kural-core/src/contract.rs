@@ -357,6 +357,16 @@ pub struct SystemHealth {
     pub active_tts_loaded: bool,
     #[serde(default)]
     pub degraded_reason: Option<String>,
+    #[serde(default)]
+    pub cloud_enabled: bool,
+    #[serde(default)]
+    pub active_reasoning_provider: String,
+    #[serde(default)]
+    pub active_stt_provider: String,
+    #[serde(default)]
+    pub active_tts_provider: String,
+    #[serde(default)]
+    pub configured_key_counts: String,
 }
 
 /// Replay target mode for a captured voice-to-voice turn.
@@ -700,5 +710,27 @@ mod tests {
         let enc = serde_json::to_string(&summary).unwrap();
         let dec: VoiceTurnSummary = serde_json::from_str(&enc).unwrap();
         assert_eq!(dec, summary);
+    }
+
+    #[test]
+    fn system_health_backward_compat_deserializes_without_cloud_fields() {
+        let legacy_json = r#"{
+            "db_ok": true,
+            "user_state_ok": true,
+            "audio_ok": true,
+            "embeddings_loaded": true,
+            "vad_loaded": true,
+            "active_stt_loaded": false,
+            "active_tts_loaded": false,
+            "degraded_reason": null
+        }"#;
+        let health: SystemHealth =
+            serde_json::from_str(legacy_json).expect("legacy system health");
+        assert!(health.db_ok);
+        assert!(!health.cloud_enabled);
+        assert!(health.active_reasoning_provider.is_empty());
+        assert!(health.active_stt_provider.is_empty());
+        assert!(health.active_tts_provider.is_empty());
+        assert!(health.configured_key_counts.is_empty());
     }
 }

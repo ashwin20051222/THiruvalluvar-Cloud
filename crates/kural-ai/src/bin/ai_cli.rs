@@ -10,13 +10,14 @@
 use std::f32::consts::PI;
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use clap::{CommandFactory, Parser, Subcommand};
+use kural_ai::cloud::resample_i16_linear;
 use kural_ai::{
-    AgeClassifier, COUPLET_PAUSE_MS, SemanticExplainer, SpeechEngine, TtsEngine,
-    extract_vocal_tract_features, has_piper_vits_model, parse_wav_pcm_mono_i16,
+    AgeClassifier, COUPLET_PAUSE_MS, CloudRouter, SemanticExplainer, SpeechEngine, TtsEngine,
+    extract_vocal_tract_features, has_piper_vits_model, mask_key, parse_wav_pcm_mono_i16,
     patch_piper_onnx_dir,
 };
 use kural_audio::{CapturedAudio, PcmChunk};
@@ -85,6 +86,13 @@ enum Cmd {
         /// Directory containing Piper `.onnx` + `.onnx.json` model files.
         dir: PathBuf,
     },
+    /// Probe every configured cloud API key (NIM, Gemini Reasoning/TTS/STT, OpenCode, OpenRouter)
+    /// and run simulated rate-limit failover checks.
+    CloudTest {
+        /// Path to workspace config.toml (default: standard AppConfig::load precedence).
+        #[arg(long)]
+        config: Option<PathBuf>,
+    },
 }
 
 fn main() -> Result<()> {
@@ -113,7 +121,274 @@ fn main() -> Result<()> {
             model_dir,
         } => cmd_synthesize(&text, &lang, output.as_deref(), speed, model_dir),
         Cmd::PatchPiperOnnx { dir } => cmd_patch_piper_onnx(&dir),
+        Cmd::CloudTest { config } => cmd_cloud_test(config),
     }
+}
+
+fn cmd_cloud_test(config_path: Option<PathBuf>) -> Result<()> {
+    let cfg = AppConfig::load(config_path.as_deref())
+        .with_context(|| "loading application configuration for cloud-test")?;
+
+    println!("=== Thiruvalluvar AI Cloud Provider Diagnostics ===");
+    println!("Cloud enabled      : {}", cfg.cloud.enabled);
+    println!("Skip local ONNX    : {}", cfg.cloud.skip_local_onnx);
+    println!("Reasoning order    : {:?}", cfg.cloud.reasoning_order);
+    println!("Configured keys    : {}", cfg.cloud.configured_key_counts_summary());
+    println!();
+
+    let mut probe_cfg = cfg.cloud.clone();
+    probe_cfg.enabled = true;
+    let router = CloudRouter::new(probe_cfg.clone());
+
+    let sys_prompt = "You are Thiruvalluvar AI. Reply with one short grounded sentence about Kural 1.";
+    let usr_prompt = "Kural 1: அகர முதல எழுத்தெல்லாம் ஆதி பகவன் முதற்றே உலகு. Meaning: As all letters begin with A, so the world begins with God. Explain in one sentence.";
+
+    let mut passed = 0usize;
+    let mut skipped = 0usize;
+    let mut failed = 0usize;
+
+    let reasoning_providers: [(&str, &[String]); 4] = [
+        ("nvidia_nim", &probe_cfg.nvidia_nim_api_keys),
+        ("gemini", &probe_cfg.gemini_api_keys),
+        ("opencode", &probe_cfg.opencode_api_keys),
+        ("openrouter", &probe_cfg.openrouter_api_keys),
+    ];
+
+    for (provider, keys) in reasoning_providers {
+        if keys.is_empty() {
+            println!("[SKIP] {provider} reasoning: 0 keys configured");
+            skipped += 1;
+            continue;
+        }
+        for (idx, key) in keys.iter().enumerate() {
+            let masked = mask_key(key);
+            let t0 = Instant::now();
+            match router.probe_reasoning_key_blocking(provider, key, sys_prompt, usr_prompt) {
+                Ok(reply) => {
+                    let ms = t0.elapsed().as_millis();
+                    let preview: String = reply
+                        .split_whitespace()
+                        .collect::<Vec<_>>()
+                        .join(" ")
+                        .chars()
+                        .take(72)
+                        .collect();
+                    println!(
+                        "[PASS] {provider} reasoning(en) key#{idx} ({masked}) {ms} ms -> \"{preview}\""
+                    );
+                    passed += 1;
+
+                    let ta_sys = "நீங்கள் திருவள்ளுவர் AI. திருக்குறள் 1 குறித்து ஒரே ஒரு எளிய தமிழ் வாக்கியத்தில் பதில் கூறுக.";
+                    let ta_usr = "குறள் 1: அகர முதல எழுத்தெல்லாம் ஆதி பகவன் முதற்றே உலகு. எளிய தமிழ் விளக்கம் ஒரு வாக்கியத்தில் கூறுக.";
+                    let t_ta = Instant::now();
+                    match router.probe_reasoning_key_blocking(provider, key, ta_sys, ta_usr) {
+                        Ok(ta_reply) => {
+                            let ta_ms = t_ta.elapsed().as_millis();
+                            let ta_preview: String = ta_reply
+                                .split_whitespace()
+                                .collect::<Vec<_>>()
+                                .join(" ")
+                                .chars()
+                                .take(72)
+                                .collect();
+                            println!(
+                                "[PASS] {provider} reasoning(ta) key#{idx} ({masked}) {ta_ms} ms -> \"{ta_preview}\""
+                            );
+                            passed += 1;
+                        }
+                        Err(err) => {
+                            let ta_ms = t_ta.elapsed().as_millis();
+                            println!(
+                                "[FAIL] {provider} reasoning(ta) key#{idx} ({masked}) {ta_ms} ms -> {err}"
+                            );
+                            failed += 1;
+                        }
+                    }
+                }
+                Err(err) => {
+                    let ms = t0.elapsed().as_millis();
+                    println!("[FAIL] {provider} reasoning key#{idx} ({masked}) {ms} ms -> {err}");
+                    failed += 1;
+                }
+            }
+        }
+    }
+
+    if probe_cfg.gemini_api_keys.is_empty() {
+        println!("[SKIP] gemini TTS/STT: 0 keys configured");
+        skipped += 1;
+    } else {
+        for (idx, key) in probe_cfg.gemini_api_keys.iter().enumerate() {
+            let masked = mask_key(key);
+
+            // TTS English
+            let t_en = Instant::now();
+            let mut en_audio_for_stt: Option<(Vec<i16>, u32)> = None;
+            match router.probe_gemini_tts_key_blocking(
+                key,
+                "As all letters begin with A, the world begins with God.",
+                Language::English,
+                AgeGroup::Adult,
+                1.0,
+            ) {
+                Ok((samples, sr)) => {
+                    let ms = t_en.elapsed().as_millis();
+                    let peak = samples
+                        .iter()
+                        .map(|&s| (f32::from(s) / 32767.0).abs())
+                        .fold(0.0_f32, f32::max);
+                    if !samples.is_empty() && sr > 0 && peak <= 0.90 {
+                        println!(
+                            "[PASS] gemini TTS(en) key#{idx} ({masked}) {ms} ms samples={} sr={sr} peak={peak:.4}",
+                            samples.len()
+                        );
+                        passed += 1;
+                        en_audio_for_stt = Some((samples, sr));
+                    } else {
+                        println!(
+                            "[FAIL] gemini TTS(en) key#{idx} ({masked}) {ms} ms invalid PCM samples={} sr={sr} peak={peak:.4}",
+                            samples.len()
+                        );
+                        failed += 1;
+                    }
+                }
+                Err(err) => {
+                    let ms = t_en.elapsed().as_millis();
+                    println!("[FAIL] gemini TTS(en) key#{idx} ({masked}) {ms} ms -> {err}");
+                    failed += 1;
+                }
+            }
+
+            // TTS Tamil
+            let t_ta = Instant::now();
+            match router.probe_gemini_tts_key_blocking(
+                key,
+                "அகர முதல எழுத்தெல்லாம் ஆதி பகவன் முதற்றே உலகு",
+                Language::Tamil,
+                AgeGroup::Adult,
+                1.0,
+            ) {
+                Ok((samples, sr)) => {
+                    let ms = t_ta.elapsed().as_millis();
+                    let peak = samples
+                        .iter()
+                        .map(|&s| (f32::from(s) / 32767.0).abs())
+                        .fold(0.0_f32, f32::max);
+                    if !samples.is_empty() && sr > 0 && peak <= 0.90 {
+                        println!(
+                            "[PASS] gemini TTS(ta) key#{idx} ({masked}) {ms} ms samples={} sr={sr} peak={peak:.4}",
+                            samples.len()
+                        );
+                        passed += 1;
+                    } else {
+                        println!(
+                            "[FAIL] gemini TTS(ta) key#{idx} ({masked}) {ms} ms invalid PCM samples={} sr={sr} peak={peak:.4}",
+                            samples.len()
+                        );
+                        failed += 1;
+                    }
+                }
+                Err(err) => {
+                    let ms = t_ta.elapsed().as_millis();
+                    println!("[FAIL] gemini TTS(ta) key#{idx} ({masked}) {ms} ms -> {err}");
+                    failed += 1;
+                }
+            }
+
+            // STT round-trip using synthesized EN audio (or 1s tone fallback)
+            let pcm_16k: Vec<f32> = if let Some((samples, sr)) = en_audio_for_stt {
+                resample_i16_linear(&samples, sr, 16_000)
+                    .into_iter()
+                    .map(|s| f32::from(s) / 32768.0)
+                    .collect()
+            } else {
+                vec![0.0_f32; 16_000]
+            };
+            let t_stt = Instant::now();
+            match router.probe_gemini_stt_key_blocking(key, &pcm_16k, Language::English) {
+                Ok(transcript) => {
+                    let ms = t_stt.elapsed().as_millis();
+                    println!(
+                        "[PASS] gemini STT round-trip key#{idx} ({masked}) {ms} ms -> \"{transcript}\""
+                    );
+                    passed += 1;
+                }
+                Err(err) => {
+                    let ms = t_stt.elapsed().as_millis();
+                    println!("[FAIL] gemini STT round-trip key#{idx} ({masked}) {ms} ms -> {err}");
+                    failed += 1;
+                }
+            }
+        }
+    }
+
+    // Simulated rate-limit failover checks
+    if probe_cfg.nvidia_nim_api_keys.len() >= 2 {
+        let sim_router = CloudRouter::new(probe_cfg.clone());
+        sim_router.simulate_key_rate_limited("nvidia_nim", 0, Duration::from_secs(60));
+        let t0 = Instant::now();
+        match sim_router.generate_grounded_answer_blocking(sys_prompt, usr_prompt) {
+            Ok(_) => {
+                println!(
+                    "[PASS] simulated failover NIM key#0 -> key#1/next ({} ms, active={})",
+                    t0.elapsed().as_millis(),
+                    sim_router.active_reasoning_provider()
+                );
+                passed += 1;
+            }
+            Err(err) => {
+                println!(
+                    "[FAIL] simulated failover NIM key#0 -> key#1 ({} ms) -> {err}",
+                    t0.elapsed().as_millis()
+                );
+                failed += 1;
+            }
+        }
+    } else {
+        println!("[SKIP] simulated failover NIM key#0 -> key#1: requires >= 2 nvidia_nim keys");
+        skipped += 1;
+    }
+
+    if !probe_cfg.nvidia_nim_api_keys.is_empty() && !probe_cfg.gemini_api_keys.is_empty() {
+        let mut nim_to_gem_cfg = probe_cfg.clone();
+        nim_to_gem_cfg.reasoning_order = vec!["nvidia_nim".to_string(), "gemini".to_string()];
+        let sim_router = CloudRouter::new(nim_to_gem_cfg);
+        for idx in 0..probe_cfg.nvidia_nim_api_keys.len() {
+            sim_router.simulate_key_rate_limited("nvidia_nim", idx, Duration::from_secs(60));
+        }
+        let t0 = Instant::now();
+        match sim_router.generate_grounded_answer_blocking(sys_prompt, usr_prompt) {
+            Ok(_) if sim_router.active_reasoning_provider() == "gemini" => {
+                println!(
+                    "[PASS] simulated failover NIM -> Gemini ({} ms)",
+                    t0.elapsed().as_millis()
+                );
+                passed += 1;
+            }
+            Ok(_) => {
+                println!(
+                    "[FAIL] simulated failover NIM -> Gemini landed on unexpected provider '{}'",
+                    sim_router.active_reasoning_provider()
+                );
+                failed += 1;
+            }
+            Err(err) => {
+                println!(
+                    "[FAIL] simulated failover NIM -> Gemini ({} ms) -> {err}",
+                    t0.elapsed().as_millis()
+                );
+                failed += 1;
+            }
+        }
+    } else {
+        println!("[SKIP] simulated failover NIM -> Gemini: requires nvidia_nim and gemini keys");
+        skipped += 1;
+    }
+
+    println!();
+    println!("Cloud diagnostic summary: passed={passed}, skipped={skipped}, failed={failed}");
+    anyhow::ensure!(failed == 0, "{failed} cloud diagnostic check(s) failed");
+    Ok(())
 }
 
 fn cmd_patch_piper_onnx(dir: &Path) -> Result<()> {

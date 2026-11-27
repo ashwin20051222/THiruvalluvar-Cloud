@@ -32,5 +32,6 @@ pub use types::{
     AudioDeviceInfo, AudioHealthStatus, CapturedAudio, EarconKind, PcmChunk, VadBackend,
 };
 pub use vad::{
-    EnergyZcrVad, FRAME_SAMPLES_16K, FrameAction, PRE_ROLL_SAMPLES_16K, UtteranceFramer,
+    DEFAULT_LISTENING_TIMEOUT_MS, DEFAULT_TRAILING_SILENCE_MS, EnergyZcrVad, FRAME_SAMPLES_16K,
+    FrameAction, PRE_ROLL_SAMPLES_16K, UtteranceFramer,
 };

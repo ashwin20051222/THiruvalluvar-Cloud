@@ -297,7 +297,7 @@ pub fn KidsScreen() -> Element {
             footer { class: "desktop-footer-dock desktop-only",
                 div { class: "dock-pill-btn",
                     span { class: "offline-dot" }
-                    span { "{tr(lang, \"ஆஃப்லைன் • Raspberry Pi 4B\", \"Offline • Raspberry Pi 4B\")}" }
+                    span { "{tr(lang, \"1,330 குறள்கள்\", \"1,330 Kurals Ready\")}" }
                 }
 
                 button {

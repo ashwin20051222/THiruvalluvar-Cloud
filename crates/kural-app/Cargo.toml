@@ -4,9 +4,10 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
+default-run = "thiruvalluvar-ai-pro"
 
 [[bin]]
-name = "thiruvalluvar-ai"
+name = "thiruvalluvar-ai-pro"
 path = "src/main.rs"
 
 [[bin]]

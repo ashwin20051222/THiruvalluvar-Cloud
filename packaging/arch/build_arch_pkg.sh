@@ -18,7 +18,7 @@ Usage: build_arch_pkg.sh [OPTIONS]
 Options:
   --out-dir <DIR>    Output directory for .pkg.tar.zst (default: dist/packages)
   --bin-dir <DIR>    Directory containing prebuilt release binaries
-  --with-models      Include models/ under /usr/share/thiruvalluvar-ai/models if populated
+  --with-models      Include models/ under /usr/share/thiruvalluvar-ai-pro/models if populated
   -h, --help         Show this help message
 EOF
 }
@@ -84,7 +84,7 @@ printf '[build_arch_pkg] Running makepkg -f -> %s\n' "${ABS_OUT_DIR}"
     makepkg -f --noconfirm
 )
 
-PKG_FILE="$(ls -1t "${ABS_OUT_DIR}"/thiruvalluvar-ai-*.pkg.tar.zst 2>/dev/null | head -n1 || true)"
+PKG_FILE="$(ls -1t "${ABS_OUT_DIR}"/thiruvalluvar-ai-pro-*.pkg.tar.zst 2>/dev/null | head -n1 || true)"
 if [[ -z "${PKG_FILE}" ]] || [[ ! -f "${PKG_FILE}" ]]; then
     printf 'ERROR: makepkg did not produce a .pkg.tar.zst file in %s\n' "${ABS_OUT_DIR}" >&2
     exit 1

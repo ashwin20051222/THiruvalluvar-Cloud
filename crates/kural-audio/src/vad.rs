@@ -9,6 +9,12 @@ pub const FRAME_SAMPLES_16K: usize = 512;
 /// Number of `16 kHz` mono samples retained in the pre-roll circular buffer (`250 ms`).
 pub const PRE_ROLL_SAMPLES_16K: usize = 4000;
 
+/// Default trailing silence window (`ms`) before VAD command capture completes.
+pub const DEFAULT_TRAILING_SILENCE_MS: u32 = 1450;
+
+/// Default maximum wait (`ms`) for speech onset before VAD command capture times out.
+pub const DEFAULT_LISTENING_TIMEOUT_MS: u32 = 7000;
+
 const FRAME_DURATION_MS: u32 = 32;
 const DEFAULT_THRESHOLD_RATIO: f32 = 2.5;
 const INITIAL_NOISE_FLOOR_RMS: f32 = 0.003;
@@ -928,5 +934,30 @@ mod tests {
             "expected steady loud background noise to stay below 8 dB, got {:.2} dB",
             captured.snr_db
         );
+    }
+
+    #[test]
+    fn energy_zcr_vad_defaults_match_cloud_and_pi_timing_constants() {
+        assert_eq!(DEFAULT_TRAILING_SILENCE_MS, 1450);
+        assert_eq!(PRE_ROLL_SAMPLES_16K, 4000);
+        assert_eq!(DEFAULT_LISTENING_TIMEOUT_MS, 7000);
+
+        let mut vad = EnergyZcrVad::default();
+        let mut framer = UtteranceFramer::new(
+            CaptureMode::VadCommand {
+                max_duration_ms: 9000,
+            },
+            0.42,
+            DEFAULT_LISTENING_TIMEOUT_MS,
+            DEFAULT_TRAILING_SILENCE_MS,
+        );
+        let silence = vec![0.0_f32; FRAME_SAMPLES_16K];
+        assert_eq!(
+            framer
+                .feed_512_frame(&silence, &mut vad)
+                .expect("feed silence"),
+            FrameAction::KeepWaiting
+        );
+        assert!(!framer.is_capturing_speech());
     }
 }

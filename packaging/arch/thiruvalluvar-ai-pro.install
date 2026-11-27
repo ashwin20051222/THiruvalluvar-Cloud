@@ -1,0 +1,94 @@
+_install_pro_desktop_shortcut() {
+    desktop_dir="$1"
+    [ -d "$desktop_dir" ] || return 0
+    [ -f /usr/share/applications/thiruvalluvar-ai-pro.desktop ] || return 0
+
+    desktop_file="${desktop_dir}/thiruvalluvar-ai-pro.desktop"
+    cp -f /usr/share/applications/thiruvalluvar-ai-pro.desktop "$desktop_file"
+    chmod +x "$desktop_file"
+
+    target_uid="$(stat -c '%u' "$desktop_dir" 2>/dev/null || true)"
+    target_gid="$(stat -c '%g' "$desktop_dir" 2>/dev/null || true)"
+    if [ -n "$target_uid" ] && [ -n "$target_gid" ]; then
+        chown "${target_uid}:${target_gid}" "$desktop_file" 2>/dev/null || true
+    fi
+
+    target_user=""
+    if [ -n "$target_uid" ]; then
+        target_user="$(id -nu "$target_uid" 2>/dev/null || true)"
+    fi
+
+    if command -v gio >/dev/null 2>&1; then
+        if [ -n "$target_user" ] && [ "$target_user" != "root" ] && [ -n "$target_uid" ]; then
+            bus_sock="/run/user/${target_uid}/bus"
+            if [ -S "$bus_sock" ] && command -v runuser >/dev/null 2>&1; then
+                runuser -u "$target_user" -- env \
+                    DBUS_SESSION_BUS_ADDRESS="unix:path=${bus_sock}" \
+                    XDG_RUNTIME_DIR="/run/user/${target_uid}" \
+                    gio set "$desktop_file" metadata::trusted true >/dev/null 2>&1 || true
+            else
+                gio set "$desktop_file" metadata::trusted true >/dev/null 2>&1 || true
+            fi
+        else
+            gio set "$desktop_file" metadata::trusted true >/dev/null 2>&1 || true
+        fi
+    fi
+}
+
+_sync_pro_desktop_shortcuts() {
+    handled_desktop=""
+    if [ -n "${SUDO_USER:-}" ] && [ "$SUDO_USER" != "root" ]; then
+        sudo_home="$(getent passwd "$SUDO_USER" 2>/dev/null | cut -d: -f6 || true)"
+        [ -n "$sudo_home" ] || sudo_home="/home/${SUDO_USER}"
+        if [ -d "${sudo_home}/Desktop" ]; then
+            _install_pro_desktop_shortcut "${sudo_home}/Desktop"
+            handled_desktop="${sudo_home}/Desktop"
+        fi
+    fi
+    for user_home in /home/*; do
+        [ -d "${user_home}/Desktop" ] || continue
+        if [ "${user_home}/Desktop" != "$handled_desktop" ]; then
+            _install_pro_desktop_shortcut "${user_home}/Desktop"
+        fi
+    done
+}
+
+post_install() {
+    if command -v gtk-update-icon-cache >/dev/null 2>&1; then
+        gtk-update-icon-cache -q -t -f /usr/share/icons/hicolor || true
+    fi
+    if command -v update-desktop-database >/dev/null 2>&1; then
+        update-desktop-database -q /usr/share/applications || true
+    fi
+    _sync_pro_desktop_shortcuts
+    echo "Thiruvalluvar AI Pro installed alongside thiruvalluvar-ai."
+    echo "Launch with: thiruvalluvar-ai-pro"
+    echo "Verify API configuration with: thiruvalluvar-ai-pro-cli cloud-test"
+}
+
+post_upgrade() {
+    if command -v gtk-update-icon-cache >/dev/null 2>&1; then
+        gtk-update-icon-cache -q -t -f /usr/share/icons/hicolor || true
+    fi
+    if command -v update-desktop-database >/dev/null 2>&1; then
+        update-desktop-database -q /usr/share/applications || true
+    fi
+    _sync_pro_desktop_shortcuts
+}
+
+post_remove() {
+    if [ -n "${SUDO_USER:-}" ] && [ "$SUDO_USER" != "root" ]; then
+        sudo_home="$(getent passwd "$SUDO_USER" 2>/dev/null | cut -d: -f6 || true)"
+        [ -n "$sudo_home" ] || sudo_home="/home/${SUDO_USER}"
+        rm -f "${sudo_home}/Desktop/thiruvalluvar-ai-pro.desktop"
+    fi
+    for user_home in /home/*; do
+        rm -f "${user_home}/Desktop/thiruvalluvar-ai-pro.desktop"
+    done
+    if command -v gtk-update-icon-cache >/dev/null 2>&1; then
+        gtk-update-icon-cache -q -t -f /usr/share/icons/hicolor || true
+    fi
+    if command -v update-desktop-database >/dev/null 2>&1; then
+        update-desktop-database -q /usr/share/applications || true
+    fi
+}

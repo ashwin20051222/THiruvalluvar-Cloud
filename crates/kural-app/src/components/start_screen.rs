@@ -279,14 +279,14 @@ pub fn StartScreen() -> Element {
                 }
             }
 
-            // Unified Offline Status Footer across all 4 Start variants (Audit Defect #2 fix)
+            // Unified Status Footer across all 4 Start variants
             footer { class: "pi-footer",
                 span { class: "status-footer-pill", role: "status",
                     span {
                         class: if snap.system_health.db_ok { "offline-dot" } else { "offline-dot offline-warn" },
                         aria_hidden: "true",
                     }
-                    span { "{tr(lang, \"ஆஃப்லைன் • 1,330 குறள்கள் தயார்\", \"Working offline • 1,330 Kurals ready\")}" }
+                    span { "{tr(lang, \"திருவள்ளுவர் AI Pro • 1,330 குறள்கள் தயார்\", \"Thiruvalluvar AI Pro • 1,330 Kurals Ready\")}" }
                 }
             }
         }

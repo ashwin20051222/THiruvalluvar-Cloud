@@ -11,23 +11,26 @@ cli = ["dep:anyhow", "dep:clap", "tokio/rt-multi-thread", "tokio/macros", "tokio
 
 [dependencies]
 anyhow = { workspace = true, optional = true }
+base64 = "0.22"
 clap = { workspace = true, optional = true }
 kural-audio = { path = "../kural-audio", default-features = false }
 kural-core = { path = "../kural-core" }
 kural-db = { path = "../kural-db", default-features = false }
 kural-voice-cmd = { path = "../kural-voice-cmd" }
+reqwest = { workspace = true }
 rustfft.workspace = true
+serde = { workspace = true }
 serde_json = { workspace = true }
 sherpa-onnx.workspace = true
 thiserror.workspace = true
-tokio = { workspace = true, features = ["sync"] }
+tokio = { workspace = true, features = ["rt-multi-thread", "sync", "time"] }
 tokio-util.workspace = true
 tracing.workspace = true
 
 [dev-dependencies]
 kural-db = { path = "../kural-db", default-features = false, features = ["test-fallback"] }
 tempfile.workspace = true
-tokio = { workspace = true, features = ["macros", "rt-multi-thread", "sync", "time"] }
+tokio = { workspace = true, features = ["io-util", "macros", "net", "rt-multi-thread", "sync", "time"] }
 
 [[bin]]
 name = "ai_cli"

@@ -1,7 +1,8 @@
 use crate::AiError;
+use crate::cloud::{CloudRouter, resample_i16_linear};
 use crate::stt::{SttEngine, load_stt_for_language};
 use kural_audio::PcmChunk;
-use kural_core::{AiConfig, Language, normalize_nfc_trimmed};
+use kural_core::{AgeGroup, AiConfig, Language, normalize_nfc_trimmed};
 use serde_json::Value as JsonValue;
 use sherpa_onnx::{
     GenerationConfig, OfflineTts, OfflineTtsConfig, OfflineTtsModelConfig,
@@ -14,6 +15,7 @@ use std::fs;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::Arc;
 use std::time::{Duration, Instant, UNIX_EPOCH};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
@@ -741,7 +743,7 @@ pub fn compute_tts_model_fingerprint(models_dir: &Path, lang: Language) -> u64 {
     hash
 }
 
-/// Single-active-language bilingual STT + streaming TTS orchestrator.
+/// Single-active-language bilingual STT + streaming TTS orchestrator (local + cloud hybrid).
 ///
 /// Enforces **drop-before-load** when switching between Tamil and English so only one heavy
 /// language STT/TTS pair resides in memory at any point in time.
@@ -755,6 +757,8 @@ pub struct SpeechEngine {
     tts: Option<PiperTts>,
     espeak_bin: Option<PathBuf>,
     active_tts_model_fingerprint: u64,
+    skip_local_onnx: bool,
+    cloud: Option<Arc<CloudRouter>>,
 }
 
 impl fmt::Debug for SpeechEngine {
@@ -765,6 +769,8 @@ impl fmt::Debug for SpeechEngine {
             .field("stt_loaded", &self.stt_loaded())
             .field("tts_loaded", &self.tts_loaded())
             .field("tts_backend", &self.tts_backend_name())
+            .field("skip_local_onnx", &self.skip_local_onnx)
+            .field("cloud_enabled", &self.cloud.as_ref().is_some_and(|c| c.is_enabled()))
             .finish_non_exhaustive()
     }
 }
@@ -779,14 +785,54 @@ impl SpeechEngine {
         initial_lang: Language,
         ai_cfg: &AiConfig,
     ) -> Result<Self, AiError> {
-        Self::with_espeak_bin(models_dir, initial_lang, ai_cfg, find_espeak_ng_binary())
+        Self::with_espeak_bin_and_cloud(
+            models_dir,
+            initial_lang,
+            ai_cfg,
+            find_espeak_ng_binary(),
+            None,
+            false,
+        )
     }
 
+    /// Construct a cloud-aware `SpeechEngine` with an optional [`CloudRouter`].
+    ///
+    /// When `cloud` enables `skip_local_onnx`, local Sherpa-ONNX STT and Piper VITS ONNX models
+    /// are not loaded into RAM at initialization or language switching.
+    pub fn new_with_cloud(
+        models_dir: &Path,
+        initial_lang: Language,
+        ai_cfg: &AiConfig,
+        cloud: Option<Arc<CloudRouter>>,
+    ) -> Result<Self, AiError> {
+        let skip_local_onnx = cloud.as_ref().is_some_and(|c| c.skip_local_onnx());
+        Self::with_espeak_bin_and_cloud(
+            models_dir,
+            initial_lang,
+            ai_cfg,
+            find_espeak_ng_binary(),
+            cloud,
+            skip_local_onnx,
+        )
+    }
+
+    #[cfg(test)]
     fn with_espeak_bin(
         models_dir: &Path,
         initial_lang: Language,
         ai_cfg: &AiConfig,
         espeak_bin: Option<PathBuf>,
+    ) -> Result<Self, AiError> {
+        Self::with_espeak_bin_and_cloud(models_dir, initial_lang, ai_cfg, espeak_bin, None, false)
+    }
+
+    fn with_espeak_bin_and_cloud(
+        models_dir: &Path,
+        initial_lang: Language,
+        ai_cfg: &AiConfig,
+        espeak_bin: Option<PathBuf>,
+        cloud: Option<Arc<CloudRouter>>,
+        skip_local_onnx: bool,
     ) -> Result<Self, AiError> {
         let mut engine = Self {
             models_dir: models_dir.to_path_buf(),
@@ -798,15 +844,30 @@ impl SpeechEngine {
             tts: None,
             espeak_bin,
             active_tts_model_fingerprint: 0,
+            skip_local_onnx,
+            cloud,
         };
         engine.ensure_language(initial_lang)?;
         Ok(engine)
+    }
+
+    fn has_cloud_stt(&self) -> bool {
+        self.cloud.as_ref().is_some_and(|c| c.has_stt_provider())
+    }
+
+    fn has_cloud_tts(&self) -> bool {
+        self.cloud.as_ref().is_some_and(|c| c.has_tts_provider())
     }
 
     fn compute_active_tts_fingerprint(&self, lang: Language) -> u64 {
         let model_fp = compute_tts_model_fingerprint(&self.models_dir, lang);
         let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
         hash = fnv1a_update(hash, self.tts_backend_name().as_bytes());
+        if let Some(cloud) = &self.cloud
+            && cloud.has_tts_provider()
+        {
+            hash = fnv1a_update(hash, cloud.config().gemini_tts_model.as_bytes());
+        }
         fnv1a_update(hash, &model_fp.to_le_bytes())
     }
 
@@ -818,6 +879,16 @@ impl SpeechEngine {
 
     /// Ensure `lang` is the sole resident language pair, dropping the previous language first.
     pub fn ensure_language(&mut self, lang: Language) -> Result<(), AiError> {
+        if self.skip_local_onnx {
+            self.stt = None;
+            self.tts = None;
+            self.active_lang = lang;
+            self.loaded_stt_lang = Some(lang);
+            self.loaded_tts_lang = Some(lang);
+            self.active_tts_model_fingerprint = self.compute_active_tts_fingerprint(lang);
+            return Ok(());
+        }
+
         let stt_ok = self.loaded_stt_lang == Some(lang);
         let tts_ok = self.loaded_tts_lang == Some(lang);
         if stt_ok && tts_ok {
@@ -852,6 +923,9 @@ impl SpeechEngine {
     }
 
     fn ensure_tts_for_run(&mut self, lang: Language, speed: f32) -> Result<(), AiError> {
+        if self.skip_local_onnx {
+            return Ok(());
+        }
         let needs_reload = match &self.tts {
             Some(piper) => {
                 self.loaded_tts_lang != Some(lang) || (piper.loaded_speed - speed).abs() > 0.005
@@ -881,22 +955,24 @@ impl SpeechEngine {
         self.active_lang
     }
 
-    /// Return `true` when an ONNX STT recognizer is currently loaded in memory.
+    /// Return `true` when cloud STT or an ONNX STT recognizer is available.
     #[must_use]
     pub fn stt_loaded(&self) -> bool {
-        self.stt.is_some()
+        self.has_cloud_stt() || self.stt.is_some()
     }
 
-    /// Return `true` when either Piper ONNX TTS or local `espeak-ng` fallback is available.
+    /// Return `true` when cloud TTS, Piper ONNX TTS, or local `espeak-ng` fallback is available.
     #[must_use]
     pub fn tts_loaded(&self) -> bool {
-        self.tts.is_some() || self.espeak_bin.is_some()
+        self.has_cloud_tts() || self.tts.is_some() || self.espeak_bin.is_some()
     }
 
-    /// Return the active TTS backend name (`"sherpa-vits"`, `"espeak-ng"`, or `"unavailable"`).
+    /// Return the active TTS backend name (`"cloud-gemini-tts"`, `"sherpa-vits"`, `"espeak-ng"`, or `"unavailable"`).
     #[must_use]
     pub fn tts_backend_name(&self) -> &'static str {
-        if self.tts.is_some() {
+        if self.has_cloud_tts() {
+            "cloud-gemini-tts"
+        } else if self.tts.is_some() {
             "sherpa-vits"
         } else if self.espeak_bin.is_some() {
             "espeak-ng"
@@ -905,22 +981,86 @@ impl SpeechEngine {
         }
     }
 
+    /// Return the active STT provider label (`"gemini"`, `"openrouter"`, `"local-sherpa-stt"`, or `"unavailable"`).
+    #[must_use]
+    pub fn active_stt_provider(&self) -> String {
+        if let Some(cloud) = &self.cloud
+            && cloud.has_stt_provider()
+        {
+            cloud.active_stt_provider()
+        } else if self.stt.is_some() {
+            "local-sherpa-stt".to_string()
+        } else {
+            "unavailable".to_string()
+        }
+    }
+
+    /// Return the active TTS provider label (`"gemini"`, `"sherpa-vits"`, `"espeak-ng"`, or `"unavailable"`).
+    #[must_use]
+    pub fn active_tts_provider(&self) -> String {
+        if let Some(cloud) = &self.cloud
+            && cloud.has_tts_provider()
+        {
+            cloud.active_tts_provider()
+        } else {
+            self.tts_backend_name().to_string()
+        }
+    }
+
     /// Transcribe `16 kHz` mono PCM speech in `lang`, returning normalized text and measured latency.
     ///
-    /// If the primary recognizer returns an empty transcript for non-empty audio, falls back once to
-    /// the alternate language recognizer via [`Self::transcribe_secondary_stt`] without evicting
-    /// resident `self.stt` or `self.tts` models.
+    /// Tries cloud STT first when configured, falling back cleanly to local Sherpa-ONNX STT
+    /// (loading from disk if skipped during startup).
     pub fn transcribe_timed(
         &mut self,
         samples_16k: &[f32],
         lang: Language,
     ) -> Result<SttTranscription, AiError> {
         let t0 = Instant::now();
-        self.ensure_language(lang)?;
+        let mut cloud_err: Option<AiError> = None;
+
+        if let Some(cloud) = &self.cloud
+            && cloud.has_stt_provider()
+        {
+            match cloud.transcribe_audio_blocking(samples_16k, lang) {
+                Ok(text) => {
+                    let latency_ms = t0.elapsed().as_millis() as u64;
+                    tracing::debug!(
+                        %lang,
+                        stt_latency_ms = latency_ms,
+                        provider = %cloud.active_stt_provider(),
+                        chars = text.len(),
+                        "cloud STT transcription completed"
+                    );
+                    return Ok(SttTranscription { text, latency_ms });
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        %lang,
+                        error = %err,
+                        "cloud STT failed; falling back to local STT if available"
+                    );
+                    cloud_err = Some(err);
+                }
+            }
+        }
+
+        if !self.skip_local_onnx {
+            self.ensure_language(lang)?;
+        } else if self.stt.is_none() || self.loaded_stt_lang != Some(lang) {
+            self.stt = None;
+            self.loaded_stt_lang = None;
+            if let Ok(Some(loaded)) = load_stt_for_language(&self.models_dir, lang, &self.ai_cfg) {
+                self.stt = Some(loaded);
+                self.loaded_stt_lang = Some(lang);
+            }
+            self.active_lang = lang;
+        }
+
         let Some(stt) = self.stt.as_mut() else {
-            return Err(AiError::ModelLoad(format!(
-                "STT model is not available for language '{lang}'"
-            )));
+            return Err(cloud_err.unwrap_or_else(|| {
+                AiError::ModelLoad(format!("STT model is not available for language '{lang}'"))
+            }));
         };
         let primary_text = stt.transcribe(samples_16k)?;
         let text = resolve_empty_transcript_fallback(
@@ -947,12 +1087,16 @@ impl SpeechEngine {
     /// Run a one-shot secondary STT pass for `alt_lang` without evicting the resident active
     /// language STT/TTS models, immediately dropping the temporary recognizer afterward.
     ///
-    /// Returns `Ok(None)` when `alt_lang`'s STT model files are absent on disk.
+    /// Returns `Ok(None)` immediately when cloud STT is active, `skip_local_onnx` is true, or
+    /// `alt_lang`'s STT model files are absent on disk.
     pub fn transcribe_secondary_stt(
         &self,
         samples_16k: &[f32],
         alt_lang: Language,
     ) -> Result<Option<SttTranscription>, AiError> {
+        if self.has_cloud_stt() || self.skip_local_onnx {
+            return Ok(None);
+        }
         if samples_16k.is_empty() {
             return Ok(Some(SttTranscription {
                 text: String::new(),
@@ -989,7 +1133,27 @@ impl SpeechEngine {
         cancel: &CancellationToken,
         pcm_tx: &mpsc::Sender<PcmChunk>,
     ) -> Result<(), AiError> {
-        self.synthesize_streaming_inner(text_chunks, lang, speed, cancel, pcm_tx, false)
+        self.synthesize_streaming_with_age(
+            text_chunks,
+            lang,
+            AgeGroup::Adult,
+            speed,
+            cancel,
+            pcm_tx,
+        )
+    }
+
+    /// Age-aware variant of [`Self::synthesize_streaming`].
+    pub fn synthesize_streaming_with_age(
+        &mut self,
+        text_chunks: &[&str],
+        lang: Language,
+        age: AgeGroup,
+        speed: f32,
+        cancel: &CancellationToken,
+        pcm_tx: &mpsc::Sender<PcmChunk>,
+    ) -> Result<(), AiError> {
+        self.synthesize_streaming_inner(text_chunks, lang, age, speed, cancel, pcm_tx, false)
             .map(|_| ())
     }
 
@@ -1008,6 +1172,27 @@ impl SpeechEngine {
             .map(|(pcm, _metrics)| pcm)
     }
 
+    /// Age-aware variant of [`Self::synthesize_streaming_collecting`].
+    pub fn synthesize_streaming_collecting_with_age(
+        &mut self,
+        text_chunks: &[&str],
+        lang: Language,
+        age: AgeGroup,
+        speed: f32,
+        cancel: &CancellationToken,
+        pcm_tx: &mpsc::Sender<PcmChunk>,
+    ) -> Result<Option<(Vec<i16>, u32)>, AiError> {
+        self.synthesize_streaming_collecting_timed_with_age(
+            text_chunks,
+            lang,
+            age,
+            speed,
+            cancel,
+            pcm_tx,
+        )
+        .map(|(pcm, _metrics)| pcm)
+    }
+
     /// Stream sentence-chunked `i16` mono PCM audio over `pcm_tx`, returning both the stitched
     /// mono buffer (on clean completion) and synthesis latency metrics.
     pub fn synthesize_streaming_collecting_timed(
@@ -1018,13 +1203,35 @@ impl SpeechEngine {
         cancel: &CancellationToken,
         pcm_tx: &mpsc::Sender<PcmChunk>,
     ) -> Result<TimedTtsCollection, AiError> {
-        self.synthesize_streaming_inner(text_chunks, lang, speed, cancel, pcm_tx, true)
+        self.synthesize_streaming_collecting_timed_with_age(
+            text_chunks,
+            lang,
+            AgeGroup::Adult,
+            speed,
+            cancel,
+            pcm_tx,
+        )
     }
 
+    /// Age-aware variant of [`Self::synthesize_streaming_collecting_timed`].
+    pub fn synthesize_streaming_collecting_timed_with_age(
+        &mut self,
+        text_chunks: &[&str],
+        lang: Language,
+        age: AgeGroup,
+        speed: f32,
+        cancel: &CancellationToken,
+        pcm_tx: &mpsc::Sender<PcmChunk>,
+    ) -> Result<TimedTtsCollection, AiError> {
+        self.synthesize_streaming_inner(text_chunks, lang, age, speed, cancel, pcm_tx, true)
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn synthesize_streaming_inner(
         &mut self,
         text_chunks: &[&str],
         lang: Language,
+        age: AgeGroup,
         speed: f32,
         cancel: &CancellationToken,
         pcm_tx: &mpsc::Sender<PcmChunk>,
@@ -1041,12 +1248,52 @@ impl SpeechEngine {
             1.0
         };
 
-        self.ensure_language(lang)?;
+        let mut cloud_err: Option<AiError> = None;
+        if let Some(cloud) = self.cloud.clone()
+            && cloud.has_tts_provider()
+        {
+            match synthesize_cloud_tts_streaming(
+                &cloud,
+                text_chunks,
+                lang,
+                age,
+                clamped_speed,
+                cancel,
+                pcm_tx,
+                collect,
+                t0,
+            ) {
+                Ok(CloudTtsOutcome::Completed(result)) => return Ok(result),
+                Ok(CloudTtsOutcome::FallbackToLocal(err)) => {
+                    tracing::warn!(
+                        %lang,
+                        error = %err,
+                        "cloud TTS failed before emitting audio; falling back to local TTS"
+                    );
+                    cloud_err = Some(err);
+                }
+                Err(err) => return Err(err),
+            }
+        }
 
-        if !self.tts_loaded() {
-            return Err(AiError::FallbackTtsUnavailable(
-                "neither Piper TTS model nor espeak-ng binary is available".to_string(),
-            ));
+        if !self.skip_local_onnx {
+            self.ensure_language(lang)?;
+        } else if self.tts.is_none()
+            && self.espeak_bin.is_none()
+            && let Ok(Some(loaded)) =
+                load_tts_for_language(&self.models_dir, lang, &self.ai_cfg, clamped_speed)
+        {
+            self.tts = Some(loaded);
+            self.loaded_tts_lang = Some(lang);
+            self.active_lang = lang;
+        }
+
+        if self.tts.is_none() && self.espeak_bin.is_none() {
+            return Err(cloud_err.unwrap_or_else(|| {
+                AiError::FallbackTtsUnavailable(
+                    "neither Piper TTS model nor espeak-ng binary is available".to_string(),
+                )
+            }));
         }
 
         let plan = build_synthesis_plan(text_chunks, lang);
@@ -1193,6 +1440,148 @@ impl SpeechEngine {
             "espeak-ng binary not found on system".to_string(),
         ))
     }
+}
+
+enum CloudTtsOutcome {
+    Completed(TimedTtsCollection),
+    FallbackToLocal(AiError),
+}
+
+fn coalesce_cloud_tts_chunks(text_chunks: &[&str], default_lang: Language) -> Vec<(String, Language)> {
+    let non_empty: Vec<&str> = text_chunks
+        .iter()
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .collect();
+
+    let raw_merged: Vec<String> = if non_empty.len() == 3
+        && detect_text_language(non_empty[0], default_lang) == Language::Tamil
+        && detect_text_language(non_empty[1], default_lang) == Language::Tamil
+    {
+        vec![
+            format!("{} {}", non_empty[0], non_empty[1]),
+            non_empty[2].to_string(),
+        ]
+    } else if non_empty.len() == 2
+        && detect_text_language(non_empty[0], default_lang) == Language::Tamil
+        && detect_text_language(non_empty[1], default_lang) == Language::Tamil
+        && !non_empty[0].contains('\n')
+        && !non_empty[1].contains('\n')
+    {
+        vec![format!("{} {}", non_empty[0], non_empty[1])]
+    } else {
+        non_empty.into_iter().map(str::to_string).collect()
+    };
+
+    raw_merged
+        .into_iter()
+        .filter_map(|chunk| {
+            let chunk_lang = detect_text_language(&chunk, default_lang);
+            let spoken = normalize_spoken_text(&chunk, chunk_lang);
+            if spoken.is_empty() || !spoken.chars().any(char::is_alphanumeric) {
+                None
+            } else {
+                Some((spoken, chunk_lang))
+            }
+        })
+        .collect()
+}
+
+#[allow(clippy::too_many_arguments)]
+fn synthesize_cloud_tts_streaming(
+    cloud: &CloudRouter,
+    text_chunks: &[&str],
+    default_lang: Language,
+    age: AgeGroup,
+    speed: f32,
+    cancel: &CancellationToken,
+    pcm_tx: &mpsc::Sender<PcmChunk>,
+    collect: bool,
+    t0: Instant,
+) -> Result<CloudTtsOutcome, AiError> {
+    let coalesced = coalesce_cloud_tts_chunks(text_chunks, default_lang);
+    if coalesced.is_empty() {
+        let elapsed = t0.elapsed().as_millis() as u64;
+        return Ok(CloudTtsOutcome::Completed((
+            None,
+            TtsSynthMetrics {
+                first_chunk_ms: elapsed,
+                total_ms: elapsed,
+            },
+        )));
+    }
+
+    let mut collected_sr: Option<u32> = None;
+    let mut collected: Vec<i16> = Vec::new();
+    let mut first_chunk_ms: Option<u64> = None;
+    let mut sent_any = false;
+    let total = coalesced.len();
+
+    for (idx, (spoken, chunk_lang)) in coalesced.into_iter().enumerate() {
+        if cancel.is_cancelled() || pcm_tx.is_closed() {
+            return Err(AiError::Cancelled);
+        }
+
+        let (samples, sr) = match cloud.synthesize_speech_blocking(&spoken, chunk_lang, age, speed) {
+            Ok(audio) => audio,
+            Err(err) => {
+                if !sent_any {
+                    return Ok(CloudTtsOutcome::FallbackToLocal(err));
+                }
+                return Err(err);
+            }
+        };
+
+        if cancel.is_cancelled() || pcm_tx.is_closed() {
+            return Err(AiError::Cancelled);
+        }
+
+        if sent_any {
+            let pause_samples = ((u64::from(sr) * u64::from(COUPLET_PAUSE_MS)) / 1000) as usize;
+            let pause_chunk = PcmChunk {
+                samples: vec![0_i16; pause_samples],
+                sample_rate_hz: sr,
+                is_final: false,
+            };
+            if collect {
+                let dst_sr = *collected_sr.get_or_insert(sr);
+                let pause_dst = resample_i16_linear(&pause_chunk.samples, sr, dst_sr);
+                collected.extend_from_slice(&pause_dst);
+            }
+            send_chunk_cancellable(pcm_tx, pause_chunk, cancel)?;
+        }
+
+        let is_final = idx + 1 == total;
+        if collect {
+            let dst_sr = *collected_sr.get_or_insert(sr);
+            let resampled = resample_i16_linear(&samples, sr, dst_sr);
+            collected.extend_from_slice(&resampled);
+        }
+
+        let chunk = PcmChunk {
+            samples,
+            sample_rate_hz: sr,
+            is_final,
+        };
+        send_chunk_cancellable(pcm_tx, chunk, cancel)?;
+        if first_chunk_ms.is_none() {
+            first_chunk_ms = Some(t0.elapsed().as_millis() as u64);
+        }
+        sent_any = true;
+    }
+
+    let total_ms = t0.elapsed().as_millis() as u64;
+    let metrics = TtsSynthMetrics {
+        first_chunk_ms: first_chunk_ms.unwrap_or(total_ms),
+        total_ms,
+    };
+    if !collect || collected.is_empty() || cancel.is_cancelled() {
+        return Ok(CloudTtsOutcome::Completed((None, metrics)));
+    }
+    Ok(CloudTtsOutcome::Completed((
+        collected_sr.map(|sr| (collected, sr)),
+        metrics,
+    )))
 }
 
 const fn alternate_language(lang: Language) -> Language {
@@ -2143,7 +2532,7 @@ fn piper_compat_cache_dir_in(cache_root: &Path, onnx_path: &Path) -> PathBuf {
         .collect();
     let slug = format!("{sanitized_stem}-{hash:016x}");
     cache_root
-        .join("thiruvalluvar-ai")
+        .join("thiruvalluvar-ai-pro")
         .join("piper-compat")
         .join(slug)
 }
@@ -3530,5 +3919,52 @@ mod tests {
                 .is_none()
         );
         assert_eq!(engine.active_language(), Language::Tamil);
+    }
+
+    #[test]
+    fn cloud_skip_local_onnx_and_tamil_couplet_coalescing_work_cleanly() {
+        use kural_core::CloudConfig;
+
+        let dir = TempDir::new().expect("tempdir");
+        let cloud_cfg = CloudConfig {
+            enabled: true,
+            skip_local_onnx: true,
+            gemini_api_keys: vec!["AIzaTestKey12345".to_string()],
+            ..CloudConfig::default()
+        };
+        let router = Arc::new(CloudRouter::new(cloud_cfg));
+
+        let engine = SpeechEngine::new_with_cloud(
+            dir.path(),
+            Language::Tamil,
+            &AiConfig::default(),
+            Some(router),
+        )
+        .expect("init cloud speech engine");
+
+        assert!(engine.stt_loaded());
+        assert!(engine.tts_loaded());
+        assert_eq!(engine.tts_backend_name(), "cloud-gemini-tts");
+        assert_eq!(engine.active_stt_provider(), "gemini");
+        assert_eq!(engine.active_tts_provider(), "gemini");
+        assert!(
+            engine
+                .transcribe_secondary_stt(&[0.0_f32; 1600], Language::English)
+                .expect("secondary skipped in cloud mode")
+                .is_none()
+        );
+
+        let coalesced = coalesce_cloud_tts_chunks(
+            &[
+                "அகர முதல எழுத்தெல்லாம் ஆதி",
+                "பகவன் முதற்றே உலகு",
+                "எழுத்துக்கெல்லாம் அகரம் முதல்.",
+            ],
+            Language::Tamil,
+        );
+        assert_eq!(coalesced.len(), 2);
+        assert!(coalesced[0].0.contains("அகர முதல"));
+        assert!(coalesced[0].0.contains("பகவன் முதற்றே"));
+        assert_eq!(coalesced[0].1, Language::Tamil);
     }
 }
