@@ -1,12 +1,14 @@
+use super::ProviderCallError;
 use super::gemini::GeminiClient;
 use super::key_pool::MultiKeyPool;
 use super::openai_compat::{ChatCompletionParams, OpenAiCompatClient};
-use super::ProviderCallError;
 use crate::AiError;
 use kural_core::{AgeGroup, CloudConfig, Language};
+use std::fs;
 use std::future::Future;
+use std::path::PathBuf;
 use std::sync::{Mutex, OnceLock};
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 use tokio::runtime::{Handle, Runtime};
 
 static FALLBACK_RUNTIME: OnceLock<Runtime> = OnceLock::new();
@@ -52,10 +54,18 @@ pub struct CloudProviderHealth {
     pub configured_key_counts: String,
 }
 
+#[derive(Debug, Clone)]
+struct SecretsWatchState {
+    path: Option<PathBuf>,
+    last_mtime: Option<SystemTime>,
+}
+
 /// Multi-provider, multi-key cloud AI failover router (Reasoning, STT, and TTS).
 #[derive(Debug)]
 pub struct CloudRouter {
     config: CloudConfig,
+    base_config: CloudConfig,
+    secrets_watch: Mutex<SecretsWatchState>,
     nim_pool: MultiKeyPool,
     gemini_pool: MultiKeyPool,
     opencode_pool: MultiKeyPool,
@@ -71,6 +81,19 @@ impl CloudRouter {
     /// Construct a [`CloudRouter`] with shared HTTP client, key pools, and failover state.
     #[must_use]
     pub fn new(config: CloudConfig) -> Self {
+        Self::with_secrets_path(config, None)
+    }
+
+    /// Construct a [`CloudRouter`] that hot-reloads `[cloud]` overrides from the Pro
+    /// `$XDG_CONFIG_HOME/thiruvalluvar-ai-pro/secrets.toml` path when its mtime changes.
+    #[must_use]
+    pub fn new_with_default_hot_reload(config: CloudConfig) -> Self {
+        Self::with_secrets_path(config, kural_core::default_pro_secrets_path())
+    }
+
+    /// Construct a [`CloudRouter`] watching an optional `secrets_path` for mtime-based hot-reload.
+    #[must_use]
+    pub fn with_secrets_path(config: CloudConfig, secrets_path: Option<PathBuf>) -> Self {
         let timeout = Duration::from_millis(config.request_timeout_ms.max(1_000));
         let http = reqwest::Client::builder()
             .timeout(timeout)
@@ -105,30 +128,30 @@ impl CloudRouter {
             quota_cd,
         );
 
-        let initial_reasoning =
-            detect_initial_reasoning_provider(&config, &nim_pool, &gemini_pool, &opencode_pool, &openrouter_pool);
-        let initial_stt = if !config.enabled {
-            "disabled".to_string()
-        } else if gemini_pool.total_keys() > 0 {
-            "gemini".to_string()
-        } else if openrouter_pool.total_keys() > 0 {
-            "openrouter".to_string()
-        } else {
-            "local".to_string()
-        };
-        let initial_tts = if !config.enabled {
-            "disabled".to_string()
-        } else if gemini_pool.total_keys() > 0 {
-            "gemini".to_string()
-        } else {
-            "local".to_string()
-        };
+        let initial_reasoning = detect_initial_reasoning_provider(
+            &config,
+            &nim_pool,
+            &gemini_pool,
+            &opencode_pool,
+            &openrouter_pool,
+        );
+        let initial_stt =
+            detect_initial_stt_provider(&config, &gemini_pool, &nim_pool, &openrouter_pool);
+        let initial_tts = detect_initial_tts_provider(&config, &gemini_pool);
 
         let gemini_client = GeminiClient::new(http.clone(), &config);
         let openai_client = OpenAiCompatClient::new(http);
+        let last_mtime = secrets_path
+            .as_deref()
+            .and_then(|p| fs::metadata(p).and_then(|m| m.modified()).ok());
 
         Self {
+            base_config: config.clone(),
             config,
+            secrets_watch: Mutex::new(SecretsWatchState {
+                path: secrets_path,
+                last_mtime,
+            }),
             nim_pool,
             gemini_pool,
             opencode_pool,
@@ -138,6 +161,62 @@ impl CloudRouter {
             active_reasoning: Mutex::new(initial_reasoning),
             active_stt: Mutex::new(initial_stt),
             active_tts: Mutex::new(initial_tts),
+        }
+    }
+
+    /// Check the watched `secrets.toml` mtime and hot-reload keys if modified.
+    pub fn maybe_reload_secrets(&self) {
+        let mut state = self
+            .secrets_watch
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let Some(path) = state.path.clone() else {
+            return;
+        };
+        let new_mtime = fs::metadata(&path).and_then(|m| m.modified()).ok();
+        if new_mtime == state.last_mtime {
+            return;
+        }
+
+        match kural_core::load_cloud_secrets_patch_file(&path, &self.base_config) {
+            Ok(updated) => {
+                self.nim_pool.replace_keys(updated.nvidia_nim_api_keys.clone());
+                self.gemini_pool.replace_keys(updated.gemini_api_keys.clone());
+                self.opencode_pool.replace_keys(updated.opencode_api_keys.clone());
+                self.openrouter_pool
+                    .replace_keys(updated.openrouter_api_keys.clone());
+                self.gemini_client.clear_cached_bases();
+                state.last_mtime = new_mtime;
+                drop(state);
+
+                self.set_active_reasoning(&detect_initial_reasoning_provider(
+                    &updated,
+                    &self.nim_pool,
+                    &self.gemini_pool,
+                    &self.opencode_pool,
+                    &self.openrouter_pool,
+                ));
+                self.set_active_stt(&detect_initial_stt_provider(
+                    &updated,
+                    &self.gemini_pool,
+                    &self.nim_pool,
+                    &self.openrouter_pool,
+                ));
+                self.set_active_tts(&detect_initial_tts_provider(&updated, &self.gemini_pool));
+
+                tracing::info!(
+                    path = %path.display(),
+                    counts = %self.configured_key_counts_from_pools(),
+                    "hot-reloaded cloud keys from secrets.toml"
+                );
+            }
+            Err(err) => {
+                tracing::warn!(
+                    path = %path.display(),
+                    error = %err,
+                    "failed to hot-reload secrets.toml; preserving existing keys"
+                );
+            }
         }
     }
 
@@ -153,20 +232,34 @@ impl CloudRouter {
 
     #[must_use]
     pub fn has_reasoning_provider(&self) -> bool {
-        self.config.enabled && self.config.has_any_reasoning_key()
+        self.maybe_reload_secrets();
+        self.config.enabled
+            && (self.nim_pool.total_keys() > 0
+                || self.gemini_pool.total_keys() > 0
+                || self.opencode_pool.total_keys() > 0
+                || self.openrouter_pool.total_keys() > 0)
     }
 
     #[must_use]
     pub fn has_stt_provider(&self) -> bool {
+        self.maybe_reload_secrets();
         self.config.enabled
-            && (self.config.has_stt_key()
-                || self.gemini_pool.total_keys() > 0
+            && (self.gemini_pool.total_keys() > 0
+                || self.nim_pool.total_keys() > 0
                 || self.openrouter_pool.total_keys() > 0)
     }
 
     #[must_use]
     pub fn has_tts_provider(&self) -> bool {
-        self.config.enabled && self.config.has_tts_key()
+        self.maybe_reload_secrets();
+        self.config.enabled && self.gemini_pool.total_keys() > 0
+    }
+
+    /// Return the count of currently healthy (non-disabled, non-cooldown) Gemini keys.
+    #[must_use]
+    pub fn available_gemini_keys(&self) -> usize {
+        self.maybe_reload_secrets();
+        self.gemini_pool.available_keys()
     }
 
     #[must_use]
@@ -193,9 +286,25 @@ impl CloudRouter {
             .clone()
     }
 
+    fn configured_key_counts_from_pools(&self) -> String {
+        format!(
+            "NIM:{} Gemini:{} OpenCode:{} OpenRouter:{}",
+            self.nim_pool.total_keys(),
+            self.gemini_pool.total_keys(),
+            self.opencode_pool.total_keys(),
+            self.openrouter_pool.total_keys()
+        )
+    }
+
     #[must_use]
     pub fn configured_key_counts(&self) -> String {
-        self.config.configured_key_counts_summary()
+        self.maybe_reload_secrets();
+        self.configured_key_counts_from_pools()
+    }
+
+    #[must_use]
+    pub fn configured_key_counts_summary(&self) -> String {
+        self.configured_key_counts()
     }
 
     #[must_use]
@@ -205,12 +314,13 @@ impl CloudRouter {
 
     #[must_use]
     pub fn health(&self) -> CloudProviderHealth {
+        self.maybe_reload_secrets();
         CloudProviderHealth {
             enabled: self.is_enabled(),
             active_reasoning_provider: self.active_reasoning_provider(),
             active_stt_provider: self.active_stt_provider(),
             active_tts_provider: self.active_tts_provider(),
-            configured_key_counts: self.configured_key_counts(),
+            configured_key_counts: self.configured_key_counts_from_pools(),
         }
     }
 
@@ -227,6 +337,7 @@ impl CloudRouter {
         system_prompt: &str,
         user_prompt: &str,
     ) -> Result<String, AiError> {
+        self.maybe_reload_secrets();
         if !self.config.enabled {
             return Err(AiError::Cloud("cloud AI is disabled in config".to_string()));
         }
@@ -444,12 +555,13 @@ impl CloudRouter {
         }
     }
 
-    /// Transcribe 16 kHz mono PCM via Gemini STT, failing over across keys and then OpenRouter.
+    /// Transcribe 16 kHz mono PCM via Gemini STT, failing over to NVIDIA NIM Omni Audio and OpenRouter.
     pub async fn transcribe_audio(
         &self,
         pcm_16k: &[f32],
         ui_lang: Language,
     ) -> Result<String, AiError> {
+        self.maybe_reload_secrets();
         if !self.config.enabled {
             return Err(AiError::Cloud("cloud AI is disabled in config".to_string()));
         }
@@ -480,6 +592,38 @@ impl CloudRouter {
                         "Gemini STT key failed; failing over"
                     );
                     errors.push(format!("gemini({}): {detail}", lease.masked));
+                }
+            }
+        }
+
+        for lease in self.nim_pool.acquire_all_healthy_order() {
+            match self
+                .openai_client
+                .transcribe_audio_nim(
+                    &lease.secret,
+                    &self.config.nvidia_nim_stt_model,
+                    &self.config.nvidia_nim_api_base,
+                    pcm_16k,
+                    ui_lang,
+                )
+                .await
+            {
+                Ok(text) => {
+                    self.nim_pool.record_success(lease.index);
+                    self.set_active_stt("nvidia_nim");
+                    return Ok(text);
+                }
+                Err(err) => {
+                    let detail = err.to_string();
+                    self.nim_pool
+                        .record_failure(lease.index, err.failure_kind(), &detail);
+                    tracing::warn!(
+                        provider = "nvidia_nim",
+                        key = %lease.masked,
+                        error = %detail,
+                        "NVIDIA NIM Omni STT key failed; failing over"
+                    );
+                    errors.push(format!("nvidia_nim({}): {detail}", lease.masked));
                 }
             }
         }
@@ -536,6 +680,7 @@ impl CloudRouter {
         age: AgeGroup,
         speed: f32,
     ) -> Result<(Vec<i16>, u32), AiError> {
+        self.maybe_reload_secrets();
         if !self.config.enabled {
             return Err(AiError::Cloud("cloud AI is disabled in config".to_string()));
         }
@@ -701,6 +846,22 @@ impl CloudRouter {
         run_async(self.gemini_client.transcribe_audio(key, pcm_16k, ui_lang))
     }
 
+    /// Diagnostic helper: directly probe NVIDIA NIM Omni audio STT with a single key.
+    pub fn probe_nim_stt_key_blocking(
+        &self,
+        key: &str,
+        pcm_16k: &[f32],
+        ui_lang: Language,
+    ) -> Result<String, ProviderCallError> {
+        run_async(self.openai_client.transcribe_audio_nim(
+            key,
+            &self.config.nvidia_nim_stt_model,
+            &self.config.nvidia_nim_api_base,
+            pcm_16k,
+            ui_lang,
+        ))
+    }
+
     fn pool_for_provider(&self, provider: &str) -> Option<&MultiKeyPool> {
         match canonical_provider_name(provider) {
             "nvidia_nim" => Some(&self.nim_pool),
@@ -767,6 +928,35 @@ fn detect_initial_reasoning_provider(
         }
     }
     "local".to_string()
+}
+
+fn detect_initial_stt_provider(
+    config: &CloudConfig,
+    gemini: &MultiKeyPool,
+    nim: &MultiKeyPool,
+    openrouter: &MultiKeyPool,
+) -> String {
+    if !config.enabled {
+        "disabled".to_string()
+    } else if gemini.total_keys() > 0 {
+        "gemini".to_string()
+    } else if nim.total_keys() > 0 {
+        "nvidia_nim".to_string()
+    } else if openrouter.total_keys() > 0 {
+        "openrouter".to_string()
+    } else {
+        "local".to_string()
+    }
+}
+
+fn detect_initial_tts_provider(config: &CloudConfig, gemini: &MultiKeyPool) -> String {
+    if !config.enabled {
+        "disabled".to_string()
+    } else if gemini.total_keys() > 0 {
+        "gemini".to_string()
+    } else {
+        "local".to_string()
+    }
 }
 
 #[cfg(test)]
@@ -900,6 +1090,7 @@ mod tests {
             nvidia_nim_api_base: String::new(),
             nvidia_nim_model: "nim-primary".to_string(),
             nvidia_nim_fallback_model: "nim-fallback".to_string(),
+            nvidia_nim_stt_model: "nim-stt-omni".to_string(),
             nvidia_nim_api_keys: Vec::new(),
             gemini_api_base: String::new(),
             gemini_vertex_api_base: String::new(),
@@ -1068,47 +1259,135 @@ mod tests {
     async fn gemini_aq_key_routes_vertex_first_and_falls_back_to_studio_while_aiza_uses_studio() {
         let vertex_hits = Arc::new(AtomicUsize::new(0));
         let vertex_hits_bg = Arc::clone(&vertex_hits);
-        let (vertex_url, _) = spawn_mock_server(move |_| {
+        let (vertex_url, vertex_reqs) = spawn_mock_server(move |req| {
             vertex_hits_bg.fetch_add(1, Ordering::SeqCst);
-            (404, r#"{"error":"not found on vertex"}"#.to_string())
+            let headers_lower = req.headers.to_ascii_lowercase();
+            assert!(!headers_lower.contains("authorization: bearer"));
+            assert!(!req._path.contains("?key="));
+            if headers_lower.contains("x-goog-api-key: aq.testvertexonlykey") {
+                (
+                    200,
+                    json!({
+                        "candidates": [{
+                            "content": {
+                                "parts": [{"text": "Vertex fallback ok"}]
+                            }
+                        }]
+                    })
+                    .to_string(),
+                )
+            } else {
+                (404, r#"{"error":"not found on vertex"}"#.to_string())
+            }
         })
         .await;
 
-        let (studio_url, studio_reqs) = spawn_mock_server(|req| {
+        let studio_hits = Arc::new(AtomicUsize::new(0));
+        let studio_hits_bg = Arc::clone(&studio_hits);
+        let (studio_url, studio_reqs) = spawn_mock_server(move |req| {
+            studio_hits_bg.fetch_add(1, Ordering::SeqCst);
+            let headers_lower = req.headers.to_ascii_lowercase();
+            assert!(!headers_lower.contains("authorization: bearer"));
+            assert!(!req._path.contains("?key="));
             let body_json: Value = serde_json::from_str(&req.body).unwrap_or(Value::Null);
             let role = body_json["contents"][0]["role"].as_str().unwrap_or_default();
             assert_eq!(role, "user");
-            (
-                200,
-                json!({
-                    "candidates": [{
-                        "content": {
-                            "parts": [{"text": "Studio fallback ok"}]
-                        }
-                    }]
-                })
-                .to_string(),
-            )
+
+            if headers_lower.contains("x-goog-api-key: aq.testvertexonlykey") {
+                (
+                    403,
+                    r#"{"error":{"code":403,"status":"PERMISSION_DENIED"}}"#.to_string(),
+                )
+            } else if headers_lower.contains("x-goog-api-key: aq.test401unsupported") {
+                (
+                    401,
+                    r#"{"error":{"code":401,"message":"ACCESS_TOKEN_TYPE_UNSUPPORTED"}}"#.to_string(),
+                )
+            } else {
+                (
+                    200,
+                    json!({
+                        "candidates": [{
+                            "content": {
+                                "parts": [{"text": "Studio primary ok"}]
+                            }
+                        }]
+                    })
+                    .to_string(),
+                )
+            }
         })
         .await;
 
-        // 1. AQ. key hits Vertex first (404), then AI Studio (200)
-        let mut cfg_aq = base_test_cloud_config();
-        cfg_aq.reasoning_order = vec!["gemini".to_string()];
-        cfg_aq.gemini_vertex_api_base = vertex_url.clone();
-        cfg_aq.gemini_api_base = studio_url.clone();
-        cfg_aq.gemini_api_keys = vec!["AQ.TestVertexKey1234".to_string()];
+        // 1. AQ. key routes to AI Studio first (200 -> 0 Vertex hits, cached for repeated calls)
+        //    and strips surrounding quotes/whitespace from the key.
+        let mut cfg_aq_studio = base_test_cloud_config();
+        cfg_aq_studio.reasoning_order = vec!["gemini".to_string()];
+        cfg_aq_studio.gemini_vertex_api_base = vertex_url.clone();
+        cfg_aq_studio.gemini_api_base = studio_url.clone();
+        cfg_aq_studio.gemini_api_keys = vec![" \"AQ.TestQuotedKey99\" ".to_string()];
 
-        let router_aq = CloudRouter::new(cfg_aq);
-        let res_aq = router_aq
+        let router_aq_studio = CloudRouter::new(cfg_aq_studio);
+        let res1 = router_aq_studio
             .generate_grounded_answer("sys", "usr")
             .await
-            .expect("AQ vertex -> studio");
-        assert_eq!(res_aq, "Studio fallback ok");
-        assert_eq!(vertex_hits.load(Ordering::SeqCst), 1);
-        assert_eq!(studio_reqs.lock().unwrap().len(), 1);
+            .expect("AQ studio first");
+        assert_eq!(res1, "Studio primary ok");
+        let res2 = router_aq_studio
+            .generate_grounded_answer("sys", "usr2")
+            .await
+            .expect("AQ studio cached");
+        assert_eq!(res2, "Studio primary ok");
+        assert_eq!(vertex_hits.load(Ordering::SeqCst), 0);
+        assert_eq!(studio_hits.load(Ordering::SeqCst), 2);
+        {
+            let recorded = studio_reqs.lock().unwrap();
+            assert!(recorded[0].headers.contains("x-goog-api-key: AQ.TestQuotedKey99\r\n"));
+        }
 
-        // 2. AIza key goes directly to AI Studio (0 Vertex hits)
+        // 2. AQ. key with 403 on AI Studio retries Vertex Express (200) and caches Vertex base.
+        let mut cfg_aq_vertex = base_test_cloud_config();
+        cfg_aq_vertex.reasoning_order = vec!["gemini".to_string()];
+        cfg_aq_vertex.gemini_vertex_api_base = vertex_url.clone();
+        cfg_aq_vertex.gemini_api_base = studio_url.clone();
+        cfg_aq_vertex.gemini_api_keys = vec!["AQ.TestVertexOnlyKey".to_string()];
+
+        let router_aq_vertex = CloudRouter::new(cfg_aq_vertex);
+        let res_v1 = router_aq_vertex
+            .generate_grounded_answer("sys", "usr")
+            .await
+            .expect("AQ 403 -> vertex");
+        assert_eq!(res_v1, "Vertex fallback ok");
+        assert_eq!(studio_hits.load(Ordering::SeqCst), 3);
+        assert_eq!(vertex_hits.load(Ordering::SeqCst), 1);
+
+        // Second call uses cached Vertex base directly (0 new AI Studio hits).
+        let res_v2 = router_aq_vertex
+            .generate_grounded_answer("sys", "usr2")
+            .await
+            .expect("AQ vertex cached");
+        assert_eq!(res_v2, "Vertex fallback ok");
+        assert_eq!(studio_hits.load(Ordering::SeqCst), 3);
+        assert_eq!(vertex_hits.load(Ordering::SeqCst), 2);
+        assert_eq!(vertex_reqs.lock().unwrap().len(), 2);
+
+        // 3. AQ. key with 401 ACCESS_TOKEN_TYPE_UNSUPPORTED on AI Studio does NOT retry Vertex.
+        let mut cfg_aq_401 = base_test_cloud_config();
+        cfg_aq_401.reasoning_order = vec!["gemini".to_string()];
+        cfg_aq_401.gemini_vertex_api_base = vertex_url.clone();
+        cfg_aq_401.gemini_api_base = studio_url.clone();
+        cfg_aq_401.gemini_api_keys = vec!["AQ.Test401Unsupported".to_string()];
+
+        let router_aq_401 = CloudRouter::new(cfg_aq_401);
+        let err_401 = router_aq_401
+            .generate_grounded_answer("sys", "usr")
+            .await
+            .unwrap_err();
+        assert!(matches!(err_401, AiError::Cloud(_)));
+        assert_eq!(studio_hits.load(Ordering::SeqCst), 4);
+        assert_eq!(vertex_hits.load(Ordering::SeqCst), 2);
+
+        // 4. AIza key goes directly to AI Studio (0 Vertex hits).
         let mut cfg_aiza = base_test_cloud_config();
         cfg_aiza.reasoning_order = vec!["gemini".to_string()];
         cfg_aiza.gemini_vertex_api_base = vertex_url;
@@ -1120,9 +1399,141 @@ mod tests {
             .generate_grounded_answer("sys", "usr")
             .await
             .expect("AIza direct studio");
-        assert_eq!(res_aiza, "Studio fallback ok");
-        assert_eq!(vertex_hits.load(Ordering::SeqCst), 1);
-        assert_eq!(studio_reqs.lock().unwrap().len(), 2);
+        assert_eq!(res_aiza, "Studio primary ok");
+        assert_eq!(vertex_hits.load(Ordering::SeqCst), 2);
+        assert_eq!(studio_hits.load(Ordering::SeqCst), 5);
+    }
+
+    #[tokio::test]
+    async fn secrets_toml_hot_reloads_on_mtime_change_and_reenables_disabled_key() {
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        let secrets_path = dir.path().join("secrets.toml");
+        fs::write(
+            &secrets_path,
+            "[cloud]\ngemini_api_keys = [\"AQ.TestBadKey1111\"]\n",
+        )
+        .unwrap();
+
+        let (studio_url, _) = spawn_mock_server(|req| {
+            let headers = req.headers.to_ascii_lowercase();
+            if headers.contains("x-goog-api-key: aizatestreloaded2222") {
+                (
+                    200,
+                    json!({
+                        "candidates": [{
+                            "content": {
+                                "parts": [{"text": "Hot-reloaded Gemini ok"}]
+                            }
+                        }]
+                    })
+                    .to_string(),
+                )
+            } else {
+                (
+                    401,
+                    r#"{"error":{"code":401,"message":"ACCESS_TOKEN_TYPE_UNSUPPORTED"}}"#.to_string(),
+                )
+            }
+        })
+        .await;
+
+        let mut cfg = base_test_cloud_config();
+        cfg.reasoning_order = vec!["gemini".to_string()];
+        cfg.gemini_api_base = studio_url;
+        cfg.gemini_api_keys = vec!["AQ.TestBadKey1111".to_string()];
+
+        let router = CloudRouter::with_secrets_path(cfg, Some(secrets_path.clone()));
+        assert_eq!(router.available_gemini_keys(), 1);
+
+        // First call returns 401 and disables the key.
+        let err = router
+            .generate_grounded_answer("sys", "usr")
+            .await
+            .unwrap_err();
+        assert!(matches!(err, AiError::Cloud(_)));
+        assert_eq!(router.available_gemini_keys(), 0);
+
+        // Corrupt secrets.toml with bumped mtime preserves existing state without panicking.
+        let t_corrupt = SystemTime::now() + Duration::from_secs(2);
+        fs::write(&secrets_path, "[cloud\nbroken_toml").unwrap();
+        fs::File::options()
+            .write(true)
+            .open(&secrets_path)
+            .unwrap()
+            .set_modified(t_corrupt)
+            .unwrap();
+        router.maybe_reload_secrets();
+        assert_eq!(router.available_gemini_keys(), 0);
+
+        // Valid updated secrets.toml with newer mtime reloads keys and re-enables pool slots.
+        let t_valid = SystemTime::now() + Duration::from_secs(4);
+        fs::write(
+            &secrets_path,
+            "[cloud]\ngemini_api_keys = [\" \\\"AIzaTestReloaded2222\\\" \"]\n",
+        )
+        .unwrap();
+        fs::File::options()
+            .write(true)
+            .open(&secrets_path)
+            .unwrap()
+            .set_modified(t_valid)
+            .unwrap();
+
+        assert_eq!(router.available_gemini_keys(), 2);
+        let ans = router
+            .generate_grounded_answer("sys", "usr")
+            .await
+            .expect("hot reload restores Gemini");
+        assert_eq!(ans, "Hot-reloaded Gemini ok");
+        assert_eq!(router.active_reasoning_provider(), "gemini");
+    }
+
+    #[tokio::test]
+    async fn gemini_stt_rotates_keys_on_429_and_normalizes_kural_number() {
+        let (studio_url, reqs) = spawn_mock_server(|req| {
+            let headers = req.headers.to_ascii_lowercase();
+            let body_json: Value = serde_json::from_str(&req.body).unwrap_or(Value::Null);
+            let prompt = body_json["contents"][0]["parts"][0]["text"]
+                .as_str()
+                .unwrap_or_default();
+            assert!(prompt.contains("Kural 128"));
+            if headers.contains("x-goog-api-key: aq.teststtratelimited1") {
+                (429, r#"{"error":"rate limit exceeded"}"#.to_string())
+            } else if headers.contains("x-goog-api-key: aizateststthealthy2") {
+                (
+                    200,
+                    json!({
+                        "candidates": [{
+                            "content": {
+                                "parts": [{"text": "\"குறள் 128\""}]
+                            }
+                        }]
+                    })
+                    .to_string(),
+                )
+            } else {
+                (401, r#"{"error":"unexpected key"}"#.to_string())
+            }
+        })
+        .await;
+
+        let mut cfg = base_test_cloud_config();
+        cfg.gemini_api_base = studio_url;
+        cfg.gemini_api_keys = vec![
+            "AQ.TestSttRateLimited1".to_string(),
+            "AIzaTestSttHealthy2".to_string(),
+        ];
+
+        let router = CloudRouter::new(cfg);
+        let pcm = [0.1_f32; 320];
+        let transcript = router
+            .transcribe_audio(&pcm, Language::Tamil)
+            .await
+            .expect("STT rotates from 429 key 1 to healthy key 2");
+        assert_eq!(transcript, "குறள் 128");
+        assert_eq!(router.active_stt_provider(), "gemini");
+        assert_eq!(router.available_gemini_keys(), 1);
+        assert_eq!(reqs.lock().unwrap().len(), 2);
     }
 
     #[tokio::test]
@@ -1196,6 +1607,58 @@ mod tests {
         assert_eq!(transcript, "குறள் 128");
         assert_eq!(router.active_stt_provider(), "gemini");
         assert_eq!(reqs.lock().unwrap().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn stt_fails_over_from_gemini_401_to_nvidia_nim_omni_and_normalizes_kural() {
+        let (gem_fail_url, _) = spawn_mock_server(|_| {
+            (
+                401,
+                r#"{"error":{"code":401,"message":"ACCESS_TOKEN_TYPE_UNSUPPORTED"}}"#.to_string(),
+            )
+        })
+        .await;
+        let (nim_url, nim_reqs) = spawn_mock_server(|req| {
+            let headers_lower = req.headers.to_ascii_lowercase();
+            assert!(headers_lower.contains("bearer nim-test-omni-key"));
+            let body_json: Value = serde_json::from_str(&req.body).unwrap_or(Value::Null);
+            assert_eq!(body_json["model"], "nim-stt-omni");
+            assert_eq!(body_json["chat_template_kwargs"]["enable_thinking"], false);
+            assert!(
+                body_json["messages"][1]["content"][1]["input_audio"]["data"]
+                    .as_str()
+                    .is_some_and(|s| !s.is_empty())
+            );
+            (
+                200,
+                json!({
+                    "choices": [{
+                        "message": {
+                            "content": "\"Explain Kural 128\""
+                        }
+                    }]
+                })
+                .to_string(),
+            )
+        })
+        .await;
+
+        let mut cfg = base_test_cloud_config();
+        cfg.gemini_api_base = gem_fail_url;
+        cfg.gemini_api_keys = vec!["AQ.TestBadSttKey".to_string()];
+        cfg.nvidia_nim_api_base = nim_url;
+        cfg.nvidia_nim_api_keys = vec!["nim-test-omni-key".to_string()];
+
+        let router = CloudRouter::new(cfg);
+        assert!(router.has_stt_provider());
+        let pcm = [0.15_f32; 320];
+        let transcript = router
+            .transcribe_audio(&pcm, Language::English)
+            .await
+            .expect("Gemini 401 STT fails over to NIM Omni STT");
+        assert_eq!(transcript, "Explain Kural 128");
+        assert_eq!(router.active_stt_provider(), "nvidia_nim");
+        assert_eq!(nim_reqs.lock().unwrap().len(), 1);
     }
 }
 

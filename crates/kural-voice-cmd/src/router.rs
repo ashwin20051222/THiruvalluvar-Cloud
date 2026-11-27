@@ -1,6 +1,6 @@
 use crate::parser::{
-    AnchoredNumber, extract_anchored_number, fuzzy_phrase_matches, is_likely_question,
-    normalize_for_matching, parse_quiz_choice,
+    AnchoredNumber, extract_anchored_number, extract_question_kural_number, fuzzy_phrase_matches,
+    is_likely_question, normalize_for_matching, parse_quiz_choice,
 };
 use kural_core::{
     AgeGroup, AppScreen, BackendCommand, BilingualCopy, CompactTabHint, Language, ModalKind,
@@ -732,7 +732,7 @@ pub const fn screen_default_target(screen: AppScreen, active_scholar: Scholar) -
 /// Returns `Some(VOICE_KURAL_RANGE_ERROR)` when an anchored Kural number is `0` or `> 1330`,
 /// or `Some(VOICE_ADHIKARAM_RANGE_ERROR)` when an anchored Adhikaram number is `0` or `> 133`.
 pub fn check_voice_number_range_error(raw: &str) -> Option<BilingualCopy> {
-    match extract_anchored_number(raw) {
+    match extract_question_kural_number(raw) {
         Some(AnchoredNumber::Kural(n) | AnchoredNumber::Bare(n)) if n == 0 || n > 1330 => {
             Some(VOICE_KURAL_RANGE_ERROR)
         }
@@ -802,8 +802,23 @@ pub fn route_transcript(raw: &str, _lang: Language, ctx: RouterContext) -> Voice
         };
     }
 
-    // 3. Guard against hijacking multi-word questions or math expressions into fuzzy/number commands.
+    // 3. Guard against hijacking multi-word questions or math expressions into fuzzy/number commands,
+    // and extract exact queried Kural numbers into `seed_kural`.
     if is_likely_question(&nfc_trimmed) {
+        if let Some(AnchoredNumber::Kural(n) | AnchoredNumber::Bare(n)) =
+            extract_question_kural_number(&nfc_trimmed)
+            && (1..=1330).contains(&n)
+        {
+            return VoiceRouteOutcome {
+                cmd: BackendCommand::AskAiQuestion {
+                    query: nfc_trimmed,
+                    seed_kural: Some(n as u16),
+                },
+                compact_tab: None,
+                toast_ta,
+                toast_en,
+            };
+        }
         return fallback(nfc_trimmed);
     }
 
@@ -1658,5 +1673,105 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn routes_exact_kural_imperatives_and_ai_questions_across_all_age_screens() {
+        for screen in [AppScreen::Kids, AppScreen::Youth, AppScreen::Adult] {
+            let ctx = RouterContext {
+                screen,
+                modal: None,
+                active_kural: 1,
+                ..default_ctx()
+            };
+
+            // Direct imperative commands outside AiChat open Kural 128 directly.
+            for direct in [
+                "128",
+                "#128",
+                "kural 128",
+                "tell me kural 128",
+                "tell me 128",
+                "tell me குறள் 128",
+                "குறள் 128",
+                "128 வது குறள்",
+                "128வது குறள்",
+                "நூற்று இருபத்தெட்டு",
+                "one hundred twenty eight",
+                "one twenty eight",
+            ] {
+                let out = route_transcript(direct, Language::English, ctx);
+                assert_eq!(
+                    out.cmd,
+                    BackendCommand::OpenKural(128),
+                    "screen={screen:?}, direct='{direct}'"
+                );
+            }
+
+            // Question/explanation forms route to AskAiQuestion seeded with exact 128.
+            for question in [
+                "explain 128",
+                "explain kural 128",
+                "குறள் எண் 128 பொருள்",
+                "128 வது குறள் பொருள்",
+                "128th kural meaning",
+                "meaning of 128",
+            ] {
+                let out = route_transcript(question, Language::Tamil, ctx);
+                assert_eq!(
+                    out.cmd,
+                    BackendCommand::AskAiQuestion {
+                        query: question.to_string(),
+                        seed_kural: Some(128),
+                    },
+                    "screen={screen:?}, question='{question}'"
+                );
+            }
+
+            // Inside active AiChat modal, questions keep AskAiQuestion with exact queried seed_kural,
+            // while direct navigation imperatives still jump via OpenKural.
+            let chat_ctx = RouterContext {
+                modal: Some(ModalKind::AiChat {
+                    seed_kural: Some(1),
+                }),
+                active_kural: 1,
+                ..ctx
+            };
+            for chat_q in [
+                "explain 128",
+                "explain kural 128",
+                "குறள் எண் 128 பொருள்",
+                "meaning of 128",
+            ] {
+                let out = route_transcript(chat_q, Language::English, chat_ctx);
+                assert_eq!(
+                    out.cmd,
+                    BackendCommand::AskAiQuestion {
+                        query: chat_q.to_string(),
+                        seed_kural: Some(128),
+                    },
+                    "AiChat screen={screen:?}, query='{chat_q}'"
+                );
+            }
+            for direct_in_chat in ["128", "kural 128", "tell me kural 128"] {
+                let out = route_transcript(direct_in_chat, Language::English, chat_ctx);
+                assert_eq!(
+                    out.cmd,
+                    BackendCommand::OpenKural(128),
+                    "AiChat direct jump screen={screen:?}, query='{direct_in_chat}'"
+                );
+            }
+        }
+
+        // Out-of-range question forms return VOICE_KURAL_RANGE_ERROR, while meta-corpus & math do not.
+        for bad in ["explain 0", "explain 1331", "குறள் எண் 1500 பொருள்"] {
+            assert_eq!(
+                check_voice_number_range_error(bad),
+                Some(VOICE_KURAL_RANGE_ERROR),
+                "expected range error for '{bad}'"
+            );
+        }
+        assert_eq!(check_voice_number_range_error("why are there 1330 kurals"), None);
+        assert_eq!(check_voice_number_range_error("42 * 10"), None);
     }
 }

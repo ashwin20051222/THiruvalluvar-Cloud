@@ -11,7 +11,8 @@ mod text;
 
 pub use canonical::{CanonicalDataset, load_and_audit_canonical};
 pub use config::{
-    AgeAiConfig, AiConfig, AppConfig, AudioConfig, CloudConfig, PathsConfig, UiConfig, mask_api_key,
+    AgeAiConfig, AiConfig, AppConfig, AudioConfig, CloudConfig, PathsConfig, UiConfig,
+    default_pro_secrets_path, load_cloud_secrets_patch_file, mask_api_key, sanitize_api_key,
 };
 pub use contract::{
     ActiveFilter, AgeDetection, AgeOutcome, AppScreen, AudioPlaybackStatus, AudioState,

@@ -322,6 +322,45 @@ fn cmd_cloud_test(config_path: Option<PathBuf>) -> Result<()> {
         }
     }
 
+    if probe_cfg.nvidia_nim_api_keys.is_empty() {
+        println!("[SKIP] nvidia_nim omni STT: 0 keys configured");
+        skipped += 1;
+    } else {
+        let nim_pcm_16k: Vec<f32> = std::process::Command::new("espeak-ng")
+            .args(["-v", "en", "--stdout", "Kural 128"])
+            .output()
+            .ok()
+            .filter(|out| out.status.success() && !out.stdout.is_empty())
+            .and_then(|out| parse_wav_pcm_mono_i16(&out.stdout).ok())
+            .map(|(samples, sr)| {
+                resample_i16_linear(&samples, sr, 16_000)
+                    .into_iter()
+                    .map(|s| f32::from(s) / 32768.0)
+                    .collect()
+            })
+            .filter(|v: &Vec<f32>| !v.is_empty())
+            .unwrap_or_else(|| vec![0.0_f32; 16_000]);
+
+        for (idx, key) in probe_cfg.nvidia_nim_api_keys.iter().enumerate() {
+            let masked = mask_key(key);
+            let t_stt = Instant::now();
+            match router.probe_nim_stt_key_blocking(key, &nim_pcm_16k, Language::English) {
+                Ok(transcript) => {
+                    let ms = t_stt.elapsed().as_millis();
+                    println!(
+                        "[PASS] nvidia_nim STT(en) key#{idx} ({masked}) {ms} ms -> \"{transcript}\""
+                    );
+                    passed += 1;
+                }
+                Err(err) => {
+                    let ms = t_stt.elapsed().as_millis();
+                    println!("[FAIL] nvidia_nim STT(en) key#{idx} ({masked}) {ms} ms -> {err}");
+                    failed += 1;
+                }
+            }
+        }
+    }
+
     // Simulated rate-limit failover checks
     if probe_cfg.nvidia_nim_api_keys.len() >= 2 {
         let sim_router = CloudRouter::new(probe_cfg.clone());

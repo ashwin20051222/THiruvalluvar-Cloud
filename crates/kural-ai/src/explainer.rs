@@ -432,6 +432,7 @@ impl SemanticExplainer {
                         Vec::new(),
                         fallback,
                         started,
+                        Some(num),
                     ))
                 }
                 AnchoredTarget::KuralOutOfRange => Ok(GroundedAnswer {
@@ -464,6 +465,7 @@ impl SemanticExplainer {
                         Vec::new(),
                         fallback,
                         started,
+                        None,
                     ))
                 }
                 AnchoredTarget::AdhikaramOutOfRange => Ok(GroundedAnswer {
@@ -477,10 +479,10 @@ impl SemanticExplainer {
             };
         }
 
-        // Point 2: Anaphoric `seed_kural` Gate.
+        // Point 2: Anaphoric & Contextual Follow-up `seed_kural` Lock (BEFORE FTS5).
         if let Some(seed_num) = seed_kural
             && (1..=1330).contains(&seed_num)
-            && is_anaphoric_seed_query(&norm_query)
+            && (is_anaphoric_seed_query(&norm_query) || is_seed_application_query(&norm_query))
         {
             let full = self.db.get_kural_full(seed_num)?;
             let fallback = compose_kural_answer(&full, age, scholar_hint, None);
@@ -492,6 +494,7 @@ impl SemanticExplainer {
                 Vec::new(),
                 fallback,
                 started,
+                Some(seed_num),
             ));
         }
 
@@ -537,22 +540,6 @@ impl SemanticExplainer {
             .collect();
 
         if !kural_confident && confident_kb.is_empty() {
-            if let Some(seed_num) = seed_kural
-                && (1..=1330).contains(&seed_num)
-                && is_seed_application_query(&norm_query)
-            {
-                let full = self.db.get_kural_full(seed_num)?;
-                let fallback = compose_kural_answer(&full, age, scholar_hint, None);
-                return Ok(self.finalize_grounded_answer(
-                    &norm_query,
-                    age,
-                    lang,
-                    vec![full],
-                    Vec::new(),
-                    fallback,
-                    started,
-                ));
-            }
             return Ok(oos_refusal(started));
         }
 
@@ -584,6 +571,7 @@ impl SemanticExplainer {
             kb_entries,
             fallback,
             started,
+            None,
         ))
     }
 
@@ -597,12 +585,19 @@ impl SemanticExplainer {
         kb_hits: Vec<KnowledgeEntry>,
         fallback: (String, String),
         started: Instant,
+        locked_kural: Option<u16>,
     ) -> GroundedAnswer {
         let (answer_ta, answer_en) = if let Some(cloud) = &self.cloud
             && cloud.has_reasoning_provider()
         {
-            let (sys_prompt, user_prompt) =
-                build_cloud_grounding_prompts(norm_query, age, lang, &cited_kurals, &kb_hits);
+            let (sys_prompt, user_prompt) = build_cloud_grounding_prompts(
+                norm_query,
+                age,
+                lang,
+                &cited_kurals,
+                &kb_hits,
+                locked_kural,
+            );
             match cloud.generate_grounded_answer_blocking(&sys_prompt, &user_prompt) {
                 Ok(raw) => parse_bilingual_cloud_response(&raw, lang, &fallback),
                 Err(err) => {
@@ -941,9 +936,10 @@ fn detect_anchored_target(norm_query: &str) -> Option<AnchoredTarget> {
         return Some(target);
     }
 
-    // Case 3: Spoken Tamil or English Kural / Adhikaram numbers (e.g. "குறள் நூற்று இருபத்தெட்டு",
+    // Case 3: Question/explanation and spoken Tamil/English Kural / Adhikaram numbers
+    // (e.g. "explain 128", "குறள் 128 விளக்கம்", "128 வது குறள்", "குறள் நூற்று இருபத்தெட்டு",
     // "kural one twenty eight", "நூற்று இருபத்தெட்டு").
-    match kural_voice_cmd::extract_anchored_number(norm_query)? {
+    match kural_voice_cmd::extract_question_kural_number(norm_query)? {
         kural_voice_cmd::AnchoredNumber::Kural(val)
         | kural_voice_cmd::AnchoredNumber::Bare(val) => {
             Some(if (KURAL_MIN..=KURAL_MAX).contains(&val) {
@@ -1458,6 +1454,7 @@ fn build_cloud_grounding_prompts(
     lang: Language,
     cited_kurals: &[FullKural],
     kb_hits: &[KnowledgeEntry],
+    locked_kural: Option<u16>,
 ) -> (String, String) {
     let age_guidance = match age {
         AgeGroup::Kids => {
@@ -1475,7 +1472,7 @@ fn build_cloud_grounding_prompts(
         Language::English => "English",
     };
 
-    let system_prompt = format!(
+    let mut system_prompt = format!(
         "You are Thiruvalluvar AI, a strictly grounded bilingual (Tamil & English) Thirukkural scholar.\n\
          RULES:\n\
          1. Answer ONLY using the verbatim Kurals, commentaries, and Knowledge Base entries supplied in the context.\n\
@@ -1485,6 +1482,11 @@ fn build_cloud_grounding_prompts(
          [TAMIL]\n<clear grounded Tamil answer>\n[/TAMIL]\n\
          [ENGLISH]\n<clear grounded English answer>\n[/ENGLISH]"
     );
+    if let Some(n) = locked_kural {
+        system_prompt.push_str(&format!(
+            "\n5. Answer ONLY about Thirukkural #{n} provided below. Do NOT substitute or cite a different Kural number."
+        ));
+    }
 
     let mut ctx = String::new();
     ctx.push_str(&format!("User Question: {norm_query}\n\n"));
@@ -2181,6 +2183,269 @@ mod tests {
                 .expect(oos);
             assert!(ans.out_of_scope, "expected OOS for '{oos}'");
             assert!(ans.cited_kurals.is_empty());
+        }
+    }
+
+    #[test]
+    fn exact_kural_128_and_contextual_followups_lock_across_all_ages_and_languages() {
+        let (_tmp, db_path) = open_or_compile_test_db();
+        let db = KuralDb::open(&db_path).expect("open db");
+        let explainer = SemanticExplainer::new(db, AiConfig::default());
+
+        let exact_128_queries = [
+            "128",
+            "#128",
+            "kural 128",
+            "tell me kural 128",
+            "explain 128",
+            "explain kural 128",
+            "குறள் 128",
+            "128 வது குறள்",
+            "128வது குறள்",
+            "குறள் எண் 128 பொருள்",
+            "நூற்று இருபத்தெட்டு",
+            "one hundred twenty eight",
+            "one twenty eight",
+        ];
+
+        let followup_128_queries = [
+            "what is the meaning of this kural?",
+            "இதன் பொருள் என்ன?",
+            "இந்த குறளின் பொருள் என்ன?",
+            "give a life example",
+            "give me a life example",
+            "வாழ்க்கை உதாரணம்",
+            "வாழ்க்கை உதாரணம் கூறு",
+        ];
+
+        for age in [AgeGroup::Kids, AgeGroup::Youth, AgeGroup::Adult] {
+            for lang in [Language::Tamil, Language::English] {
+                for q in exact_128_queries {
+                    let ans = explainer
+                        .ask_question(q, age, lang, Some(1))
+                        .expect(q);
+                    assert!(!ans.out_of_scope, "OOS for '{q}' ({age:?}, {lang:?})");
+                    assert_eq!(
+                        ans.cited_kurals.len(),
+                        1,
+                        "expected 1 kural for '{q}' ({age:?}, {lang:?})"
+                    );
+                    assert_eq!(
+                        ans.cited_kurals[0].kural.number, 128,
+                        "wrong kural for '{q}' ({age:?}, {lang:?})"
+                    );
+                    assert!(ans.kb_hits.is_empty());
+                }
+
+                for fq in followup_128_queries {
+                    let ans = explainer
+                        .ask_question(fq, age, lang, Some(128))
+                        .expect(fq);
+                    assert!(!ans.out_of_scope, "OOS for follow-up '{fq}' ({age:?}, {lang:?})");
+                    assert_eq!(
+                        ans.cited_kurals.len(),
+                        1,
+                        "expected 1 kural for follow-up '{fq}' ({age:?}, {lang:?})"
+                    );
+                    assert_eq!(
+                        ans.cited_kurals[0].kural.number, 128,
+                        "follow-up drifted from #128 for '{fq}' ({age:?}, {lang:?})"
+                    );
+                }
+
+                for oos in [
+                    "Give a life example of quantum physics",
+                    "What is the meaning of quantum physics?",
+                    "Tell me a story about trains",
+                    "What is 42 * 10?",
+                    "Tell me Python quicksort",
+                    "Article 370",
+                    "year 2026",
+                    "500 rupees",
+                ] {
+                    let ans = explainer
+                        .ask_question(oos, age, lang, Some(128))
+                        .expect(oos);
+                    assert!(ans.out_of_scope, "expected OOS for '{oos}' ({age:?}, {lang:?})");
+                    assert!(ans.cited_kurals.is_empty());
+                }
+            }
+        }
+
+        // Out-of-range question forms return VOICE_KURAL_RANGE_ERROR.
+        for bad in ["explain 0", "explain 1331", "குறள் எண் 1500 பொருள்"] {
+            let ans = explainer
+                .ask_question(bad, AgeGroup::Youth, Language::English, None)
+                .expect(bad);
+            assert!(ans.out_of_scope);
+            assert!(ans.cited_kurals.is_empty());
+            assert_eq!(ans.answer_en, VOICE_KURAL_RANGE_ERROR.en);
+        }
+
+        // Meta-corpus question is NOT hijacked as Kural 1330.
+        let meta = explainer
+            .ask_question("why are there 1330 kurals", AgeGroup::Youth, Language::English, None)
+            .expect("meta corpus");
+        assert!(!meta.out_of_scope);
+        assert!(meta.cited_kurals.is_empty());
+        assert!(!meta.kb_hits.is_empty());
+    }
+
+    #[test]
+    fn cloud_grounding_prompt_locks_single_kural_and_preserves_cited_kurals() {
+        use kural_core::CloudConfig;
+        use serde_json::{Value, json};
+        use std::sync::Mutex;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .expect("mock runtime");
+
+        let captured_bodies: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
+        let captured_bg = Arc::clone(&captured_bodies);
+
+        let base_url = rt.block_on(async move {
+            let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+            let addr = listener.local_addr().expect("addr");
+            tokio::spawn(async move {
+                loop {
+                    let Ok((mut socket, _)) = listener.accept().await else {
+                        break;
+                    };
+                    let captured_conn = Arc::clone(&captured_bg);
+                    tokio::spawn(async move {
+                        let mut buf = Vec::with_capacity(8192);
+                        let mut tmp = [0_u8; 2048];
+                        let header_end;
+                        loop {
+                            let n = match socket.read(&mut tmp).await {
+                                Ok(0) | Err(_) => return,
+                                Ok(n) => n,
+                            };
+                            buf.extend_from_slice(&tmp[..n]);
+                            if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                                header_end = pos + 4;
+                                break;
+                            }
+                        }
+                        let head_str = String::from_utf8_lossy(&buf[..header_end]).to_string();
+                        let content_length = head_str
+                            .lines()
+                            .find_map(|line| {
+                                let (name, val) = line.split_once(':')?;
+                                if name.eq_ignore_ascii_case("content-length") {
+                                    val.trim().parse::<usize>().ok()
+                                } else {
+                                    None
+                                }
+                            })
+                            .unwrap_or(0);
+                        while buf.len() < header_end + content_length {
+                            let n = match socket.read(&mut tmp).await {
+                                Ok(0) | Err(_) => break,
+                                Ok(n) => n,
+                            };
+                            buf.extend_from_slice(&tmp[..n]);
+                        }
+                        let body_end = (header_end + content_length).min(buf.len());
+                        let body_json: Value =
+                            serde_json::from_slice(&buf[header_end..body_end]).unwrap_or(Value::Null);
+                        captured_conn
+                            .lock()
+                            .unwrap_or_else(|p| p.into_inner())
+                            .push(body_json);
+
+                        let resp_body = json!({
+                            "choices": [{
+                                "message": {
+                                    "content": "[TAMIL]\nகுறள் 128 விளக்கம்.\n[/TAMIL]\n[ENGLISH]\nExplanation for Kural 128.\n[/ENGLISH]"
+                                }
+                            }]
+                        })
+                        .to_string();
+                        let raw_resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp_body}",
+                            resp_body.len()
+                        );
+                        let _ = socket.write_all(raw_resp.as_bytes()).await;
+                        let _ = socket.shutdown().await;
+                    });
+                }
+            });
+            format!("http://{addr}")
+        });
+
+        let cloud_cfg = CloudConfig {
+            enabled: true,
+            skip_local_onnx: true,
+            request_timeout_ms: 5_000,
+            key_cooldown_secs: 60,
+            quota_cooldown_secs: 600,
+            reasoning_order: vec!["nvidia_nim".to_string()],
+            nvidia_nim_api_base: base_url,
+            nvidia_nim_model: "mock-nim".to_string(),
+            nvidia_nim_fallback_model: "mock-nim-fb".to_string(),
+            nvidia_nim_stt_model: "nvidia/nemotron-3-nano-omni-30b-a3b-reasoning".to_string(),
+            nvidia_nim_api_keys: vec!["mock-test-key".to_string()],
+            gemini_api_base: String::new(),
+            gemini_vertex_api_base: String::new(),
+            gemini_stt_model: String::new(),
+            gemini_reasoning_model: String::new(),
+            gemini_tts_model: String::new(),
+            gemini_api_keys: Vec::new(),
+            opencode_api_base: String::new(),
+            opencode_model: String::new(),
+            opencode_api_keys: Vec::new(),
+            openrouter_api_base: String::new(),
+            openrouter_model: String::new(),
+            openrouter_api_keys: Vec::new(),
+        };
+        let router = Arc::new(CloudRouter::new(cloud_cfg));
+
+        let (_tmp, db_path) = open_or_compile_test_db();
+        let db = KuralDb::open(&db_path).expect("open db");
+        let explainer = SemanticExplainer::new_with_cloud(db, AiConfig::default(), Some(router));
+
+        // 1) Explicit Kural 128 query overrides stale seed_kural = Some(1)
+        let ans_explicit = explainer
+            .ask_question("explain 128", AgeGroup::Youth, Language::English, Some(1))
+            .expect("cloud explicit 128");
+        assert!(!ans_explicit.out_of_scope);
+        assert_eq!(ans_explicit.cited_kurals.len(), 1);
+        assert_eq!(ans_explicit.cited_kurals[0].kural.number, 128);
+        assert_eq!(ans_explicit.answer_en, "Explanation for Kural 128.");
+
+        // 2) Contextual follow-up locks to seed_kural = Some(128)
+        let ans_followup = explainer
+            .ask_question(
+                "give me a life example",
+                AgeGroup::Youth,
+                Language::English,
+                Some(128),
+            )
+            .expect("cloud followup 128");
+        assert!(!ans_followup.out_of_scope);
+        assert_eq!(ans_followup.cited_kurals.len(), 1);
+        assert_eq!(ans_followup.cited_kurals[0].kural.number, 128);
+
+        let recorded = captured_bodies.lock().unwrap();
+        assert_eq!(recorded.len(), 2);
+        for req_body in recorded.iter() {
+            let sys = req_body["messages"][0]["content"]
+                .as_str()
+                .unwrap_or_default();
+            let usr = req_body["messages"][1]["content"]
+                .as_str()
+                .unwrap_or_default();
+            assert!(
+                sys.contains("5. Answer ONLY about Thirukkural #128 provided below. Do NOT substitute or cite a different Kural number."),
+                "missing lock instruction in system prompt: {sys}"
+            );
+            assert!(usr.contains("- Kural 128"), "missing Kural 128 context: {usr}");
         }
     }
 }

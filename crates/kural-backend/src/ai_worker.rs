@@ -124,7 +124,15 @@ impl AiWorkerHandle {
                     return;
                 }
 
-                while let Ok(cmd) = rx.recv() {
+                loop {
+                    if worker_shutting_down.load(Ordering::Acquire) {
+                        break;
+                    }
+                    let cmd = match rx.recv_timeout(Duration::from_millis(50)) {
+                        Ok(cmd) => cmd,
+                        Err(std_mpsc::RecvTimeoutError::Timeout) => continue,
+                        Err(std_mpsc::RecvTimeoutError::Disconnected) => break,
+                    };
                     if worker_shutting_down.load(Ordering::Acquire) {
                         break;
                     }

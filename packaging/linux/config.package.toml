@@ -54,6 +54,7 @@ reasoning_order = ["nvidia_nim", "gemini", "opencode", "openrouter"]
 nvidia_nim_api_base = "https://integrate.api.nvidia.com/v1"
 nvidia_nim_model = "nvidia/nemotron-3-ultra-550b-a55b"
 nvidia_nim_fallback_model = "nvidia/llama-3.3-nemotron-super-49b-v1.5"
+nvidia_nim_stt_model = "nvidia/nemotron-3-nano-omni-30b-a3b-reasoning"
 nvidia_nim_api_keys = []
 
 gemini_api_base = "https://generativelanguage.googleapis.com/v1beta"

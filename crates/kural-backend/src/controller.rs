@@ -164,6 +164,7 @@ enum InternalMsg {
         nav_epoch: u64,
         turn_id: Option<u64>,
         seed_kural: Option<u16>,
+        query: String,
         lang: kural_core::Language,
         result: Result<GroundedAnswer, BilingualMsg>,
     },
@@ -234,7 +235,9 @@ impl BackendHandle {
         let pool_idx = find_kural_idx(&pool, current_kural.kural.number);
 
         let cloud_router = if config.cloud.enabled {
-            Some(Arc::new(CloudRouter::new(config.cloud.clone())))
+            Some(Arc::new(CloudRouter::new_with_default_hot_reload(
+                config.cloud.clone(),
+            )))
         } else {
             None
         };
@@ -1103,6 +1106,7 @@ impl BackendController {
                 nav_epoch,
                 turn_id,
                 seed_kural,
+                query,
                 lang,
                 result,
             } => {
@@ -1113,6 +1117,13 @@ impl BackendController {
                     self.explainer.active_reasoning_provider();
                 match result {
                     Ok(ans) => {
+                        let synced = resolve_ai_sync_kural(&query, &ans);
+                        let effective_seed = if let Some(sync_num) = synced {
+                            self.sync_current_kural_silently(sync_num);
+                            Some(sync_num)
+                        } else {
+                            seed_kural
+                        };
                         let oos = ans.out_of_scope;
                         let spoken_text = if oos {
                             match lang {
@@ -1147,7 +1158,9 @@ impl BackendController {
                             turn.cited_kurals = cited_nums;
                         }
                         self.last_ai_answer = Some(ans.clone());
-                        self.state.modal = Some(ModalKind::AiChat { seed_kural });
+                        self.state.modal = Some(ModalKind::AiChat {
+                            seed_kural: effective_seed,
+                        });
                         self.publish_snapshot();
                         self.emit_event(UiTransientEvent::AiAnswerReady(ans));
                         let spoken_lang = detect_text_language(&spoken_text, lang);
@@ -1184,6 +1197,14 @@ impl BackendController {
                     self.explainer.active_reasoning_provider();
                 match result {
                     Ok(ans) => {
+                        if let Some(sync_num) = resolve_ai_sync_kural(&query, &ans) {
+                            self.sync_current_kural_silently(sync_num);
+                            if matches!(self.state.modal, Some(ModalKind::AiChat { .. })) {
+                                self.state.modal = Some(ModalKind::AiChat {
+                                    seed_kural: Some(sync_num),
+                                });
+                            }
+                        }
                         self.last_ai_answer = Some(ans.clone());
                         if self.state.prefs.auto_speak_text && !ans.out_of_scope {
                             let lang = self.state.prefs.lang;
@@ -1437,6 +1458,29 @@ impl BackendController {
                 });
             }
         }
+    }
+
+    fn sync_current_kural_silently(&mut self, num: u16) {
+        let Ok(full) = self.corpus.get_kural_full(num) else {
+            return;
+        };
+        if !self.pool.contains(&num) {
+            self.state.active_filter = None;
+            let mut pool = default_pool_or_fallback(&self.corpus, self.state.screen, num)
+                .unwrap_or_else(|_| (1..=1330).collect());
+            if !pool.contains(&num) {
+                pool = (1..=1330).collect();
+            }
+            self.pool = pool;
+        }
+        let idx = find_kural_idx(&self.pool, num);
+        self.state.current_kural = full;
+        self.state.pool_len = self.pool.len();
+        self.state.pool_idx = idx;
+        let active_age = active_age_for_screen(self.state.screen, self.state.prefs.default_age);
+        self.state.prefs.set_last_kural_for(active_age, num);
+        self.schedule_prefs_debounce();
+        self.update_effective_scholar_and_notify(self.state.screen == AppScreen::Adult);
     }
 
     fn force_speak_kural_and_meaning(&mut self) {
@@ -2152,6 +2196,7 @@ impl BackendController {
         session_id: u64,
         nav_epoch: u64,
     ) {
+        let query_for_done = query.clone();
         let explainer = self.explainer.clone();
         let age = active_age_for_screen(self.state.screen, self.state.prefs.default_age);
         let audio = self.audio.clone();
@@ -2196,6 +2241,7 @@ impl BackendController {
                     nav_epoch,
                     turn_id,
                     seed_kural,
+                    query: query_for_done,
                     lang,
                     result: res,
                 })
@@ -2260,6 +2306,25 @@ impl BackendController {
         let internal_tx = self.internal_tx.clone();
         tokio::spawn(async move {
             let res = tokio::task::spawn_blocking(move || {
+                if let Some(
+                    kural_voice_cmd::AnchoredNumber::Kural(n)
+                    | kural_voice_cmd::AnchoredNumber::Bare(n),
+                ) = kural_voice_cmd::extract_anchored_number(&query)
+                    && (1..=1330).contains(&n)
+                {
+                    let full = corpus
+                        .get_kural_full(n as u16)
+                        .map_err(|e| e.to_string())?;
+                    return Ok(kural_core::SearchOutcome {
+                        query,
+                        did_you_mean: None,
+                        hits: vec![kural_core::SearchHit {
+                            kural: full_kural_to_summary(full),
+                            match_kind: kural_core::SearchMatchKind::ExactNumber,
+                            score: 100.0,
+                        }],
+                    });
+                }
                 corpus
                     .search_hybrid_rrf(&query, division_id, min_cos, RRF_K, TEXT_SEARCH_LIMIT)
                     .map(|h| h.outcome)
@@ -2631,16 +2696,25 @@ impl BackendController {
         let tts_epoch = self.tts_epoch;
         let nav_epoch = self.nav_epoch;
         let kural_number = self.state.current_kural.kural.number;
-        let age = active_age_for_screen(self.state.screen, self.state.prefs.default_age);
-        let speed = effective_tts_speed(self.state.prefs.speech_speed, self.state.screen);
+        let screen = self.state.screen;
+        let effective_scholar = self.state.effective_scholar;
+        let tts_provider = self.state.system_health.active_tts_provider.clone();
+        let initial_fp = self.active_tts_model_fingerprint;
+        let age = active_age_for_screen(screen, self.state.prefs.default_age);
+        let speed = effective_tts_speed(self.state.prefs.speech_speed, screen);
         let speed_pct = (snap_speech_speed(speed) * 100.0).round() as u32;
         let content = chunks.join("\n");
-        let keyed_content = format!("s{speed_pct}:{content}");
-        let u64_key = compute_tts_cache_key(
-            hash_tts_content(&keyed_content),
-            lang_code(lang),
+        let u64_key = compute_scoped_tts_cache_key(
+            kural_number,
+            lang,
+            screen,
+            effective_scholar,
+            target,
+            &tts_provider,
+            speed_pct,
+            &content,
             persona_code,
-            self.active_tts_model_fingerprint,
+            initial_fp,
         );
 
         let cancel = CancellationToken::new();
@@ -2687,6 +2761,18 @@ impl BackendController {
 
                 match (play_res, synth_res) {
                     (Ok(()), Ok((caps, maybe_pcm))) => {
+                        let commit_key = compute_scoped_tts_cache_key(
+                            kural_number,
+                            lang,
+                            screen,
+                            effective_scholar,
+                            target,
+                            &caps.active_tts_provider,
+                            speed_pct,
+                            &content,
+                            persona_code,
+                            caps.tts_model_fingerprint,
+                        );
                         let _ = internal_tx.send(InternalMsg::SpeechCapsUpdated(caps)).await;
                         let mut saved_audio = false;
                         if !task_cancel.is_cancelled()
@@ -2696,7 +2782,7 @@ impl BackendController {
                             let arc_pcm: Arc<[i16]> = Arc::from(pcm);
                             if audio
                                 .commit_completed_tts_with_speed(
-                                    u64_key,
+                                    commit_key,
                                     arc_pcm.clone(),
                                     sr,
                                     speed,
@@ -2712,9 +2798,14 @@ impl BackendController {
                                         .record_voice_turn_user(tid, Arc::from([0.0_f32]))
                                         .await;
                                 }
-                                let _ = audio
-                                    .attach_voice_turn_ai_with_speed(tid, arc_pcm, sr, speed)
-                                    .await;
+                                if !matches!(
+                                    audio.attach_cached_tts_to_voice_turn(tid, commit_key).await,
+                                    Ok(true)
+                                ) {
+                                    let _ = audio
+                                        .attach_voice_turn_ai_with_speed(tid, arc_pcm, sr, speed)
+                                        .await;
+                                }
                             }
                         }
                         (true, saved_audio, None)
@@ -3106,6 +3197,60 @@ const fn target_persona_code(screen: AppScreen, target: kural_core::SpeakTarget)
         kural_core::SpeakTarget::AiAnswer => 0,
     };
     base + sub
+}
+
+fn resolve_ai_sync_kural(query: &str, ans: &GroundedAnswer) -> Option<u16> {
+    if ans.out_of_scope || ans.cited_kurals.len() != 1 {
+        return None;
+    }
+    let cited = ans.cited_kurals[0].kural.number;
+    match kural_voice_cmd::extract_question_kural_number(query) {
+        Some(kural_voice_cmd::AnchoredNumber::Kural(n) | kural_voice_cmd::AnchoredNumber::Bare(n))
+            if (1..=1330).contains(&n) && n as u16 == cited =>
+        {
+            Some(cited)
+        }
+        _ => None,
+    }
+}
+
+fn full_kural_to_summary(full: kural_core::FullKural) -> KuralSummary {
+    KuralSummary {
+        number: full.kural.number,
+        division_id: full.kural.division_id,
+        adhikaram_id: full.kural.adhikaram_id,
+        adhikaram_ta: full.adhikaram.name_ta,
+        adhikaram_en: full.adhikaram.name_en,
+        line1_ta: full.kural.line1_ta,
+        line2_ta: full.kural.line2_ta,
+        transliteration1: full.kural.transliteration1,
+        transliteration2: full.kural.transliteration2,
+        translation_en: full.kural.translation_en,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn compute_scoped_tts_cache_key(
+    kural_number: u16,
+    lang: kural_core::Language,
+    screen: AppScreen,
+    effective_scholar: Scholar,
+    target: kural_core::SpeakTarget,
+    tts_provider: &str,
+    speed_pct: u32,
+    content: &str,
+    persona_code: u8,
+    model_fingerprint: u64,
+) -> u64 {
+    let keyed_content = format!(
+        "k{kural_number}:l{lang}:sc{screen:?}:sch{effective_scholar:?}:t{target:?}:p{tts_provider}:s{speed_pct}:{content}"
+    );
+    compute_tts_cache_key(
+        hash_tts_content(&keyed_content),
+        lang_code(lang),
+        persona_code,
+        model_fingerprint,
+    )
 }
 
 #[cfg(test)]
@@ -4152,6 +4297,7 @@ mod tests {
                 nav_epoch: ctrl.nav_epoch,
                 turn_id: None,
                 seed_kural: Some(1),
+                query: "குறள் 1 பொருள் என்ன?".to_string(),
                 lang: Language::Tamil,
                 result: timed_out_voice_ai,
             });
@@ -4568,6 +4714,7 @@ mod tests {
                 nav_epoch: ctrl.nav_epoch,
                 turn_id: Some(voice_tid),
                 seed_kural: Some(1),
+                query: "குறள் 1 பொருள் என்ன?".to_string(),
                 lang: Language::Tamil,
                 result: Ok(make_answer()),
             });
@@ -4711,6 +4858,252 @@ mod tests {
         assert_eq!(cached.samples, vec![100_i16, -100_i16, 50_i16]);
         assert_eq!(cached.sample_rate_hz, 22_050);
         assert!((speed - 1.0).abs() < f32::EPSILON);
+
+        handle.shutdown();
+    }
+
+    #[test]
+    fn scoped_tts_cache_key_isolates_kural_lang_screen_scholar_target_and_provider() {
+        let content = "அகர முதல எழுத்தெல்லாம் ஆதி";
+        let base = compute_scoped_tts_cache_key(
+            128,
+            Language::Tamil,
+            AppScreen::Adult,
+            Scholar::MuVa,
+            kural_core::SpeakTarget::KuralAndMeaning,
+            "gemini",
+            100,
+            content,
+            32,
+            42,
+        );
+        let same = compute_scoped_tts_cache_key(
+            128,
+            Language::Tamil,
+            AppScreen::Adult,
+            Scholar::MuVa,
+            kural_core::SpeakTarget::KuralAndMeaning,
+            "gemini",
+            100,
+            content,
+            32,
+            42,
+        );
+        assert_eq!(base, same);
+
+        let diff_kural = compute_scoped_tts_cache_key(
+            129,
+            Language::Tamil,
+            AppScreen::Adult,
+            Scholar::MuVa,
+            kural_core::SpeakTarget::KuralAndMeaning,
+            "gemini",
+            100,
+            content,
+            32,
+            42,
+        );
+        let diff_lang = compute_scoped_tts_cache_key(
+            128,
+            Language::English,
+            AppScreen::Adult,
+            Scholar::MuVa,
+            kural_core::SpeakTarget::KuralAndMeaning,
+            "gemini",
+            100,
+            content,
+            32,
+            42,
+        );
+        let diff_screen_kids = compute_scoped_tts_cache_key(
+            128,
+            Language::Tamil,
+            AppScreen::Kids,
+            Scholar::MuVa,
+            kural_core::SpeakTarget::KuralAndMeaning,
+            "gemini",
+            100,
+            content,
+            32,
+            42,
+        );
+        let diff_screen_youth = compute_scoped_tts_cache_key(
+            128,
+            Language::Tamil,
+            AppScreen::Youth,
+            Scholar::MuVa,
+            kural_core::SpeakTarget::KuralAndMeaning,
+            "gemini",
+            100,
+            content,
+            32,
+            42,
+        );
+        let diff_scholar = compute_scoped_tts_cache_key(
+            128,
+            Language::Tamil,
+            AppScreen::Adult,
+            Scholar::Solomon,
+            kural_core::SpeakTarget::KuralAndMeaning,
+            "gemini",
+            100,
+            content,
+            32,
+            42,
+        );
+        let diff_target = compute_scoped_tts_cache_key(
+            128,
+            Language::Tamil,
+            AppScreen::Adult,
+            Scholar::MuVa,
+            kural_core::SpeakTarget::KuralOnly,
+            "gemini",
+            100,
+            content,
+            32,
+            42,
+        );
+        let diff_provider = compute_scoped_tts_cache_key(
+            128,
+            Language::Tamil,
+            AppScreen::Adult,
+            Scholar::MuVa,
+            kural_core::SpeakTarget::KuralAndMeaning,
+            "espeak-ng",
+            100,
+            content,
+            32,
+            42,
+        );
+
+        let keys = [
+            base,
+            diff_kural,
+            diff_lang,
+            diff_screen_kids,
+            diff_screen_youth,
+            diff_scholar,
+            diff_target,
+            diff_provider,
+        ];
+        for (i, a) in keys.iter().enumerate() {
+            for (j, b) in keys.iter().enumerate() {
+                if i != j {
+                    assert_ne!(a, b, "cache keys at indices {i} and {j} must be isolated");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn backend_handle_syncs_exact_kural_128_across_kids_youth_and_adult() {
+        let tmp = TempDir::new().expect("tempdir");
+        let cfg = test_config(&tmp);
+        let handle = BackendHandle::start(cfg).expect("BackendHandle::start");
+        let mut events = handle.subscribe_events();
+        let rt = tokio::runtime::Runtime::new().unwrap();
+
+        let wait_snapshot = |pred: &dyn Fn(&UiSnapshot) -> bool| {
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while Instant::now() < deadline {
+                let s = handle.current_snapshot();
+                if pred(&s) {
+                    return s;
+                }
+                std::thread::sleep(Duration::from_millis(15));
+            }
+            handle.current_snapshot()
+        };
+
+        handle.dispatch(BackendCommand::SetAutoSpeakText(false));
+        let _ = wait_snapshot(&|s| !s.auto_speak_text);
+
+        for age in [AgeGroup::Kids, AgeGroup::Youth, AgeGroup::Adult] {
+            let expected_screen = AppScreen::from(age);
+            handle.dispatch(BackendCommand::SelectAge(age));
+            let s = wait_snapshot(&|s| s.screen == expected_screen);
+            assert_eq!(s.screen, expected_screen);
+
+            // Direct OpenKural(128) across Kids, Youth, and Adult.
+            handle.dispatch(BackendCommand::OpenKural(1));
+            let _ = wait_snapshot(&|s| s.current_kural.kural.number == 1);
+            handle.dispatch(BackendCommand::OpenKural(128));
+            let s128 = wait_snapshot(&|s| s.current_kural.kural.number == 128);
+            assert_eq!(s128.current_kural.kural.number, 128);
+
+            // Kids also opens Kurals > 1080 (e.g. #1200) cleanly via pool fixup.
+            if age == AgeGroup::Kids {
+                handle.dispatch(BackendCommand::OpenKural(1200));
+                let s1200 = wait_snapshot(&|s| s.current_kural.kural.number == 1200);
+                assert_eq!(s1200.current_kural.kural.number, 1200);
+            }
+
+            // AI Chat AskAiQuestion syncs current_kural and ModalKind::AiChat seed_kural to #128.
+            for query in ["explain kural 128", "explain 128", "குறள் எண் 128 பொருள்"] {
+                while events.try_recv().is_ok() {}
+                handle.dispatch(BackendCommand::OpenKural(1));
+                handle.dispatch(BackendCommand::OpenModal(ModalKind::AiChat {
+                    seed_kural: Some(1),
+                }));
+                let pre = wait_snapshot(&|s| {
+                    s.current_kural.kural.number == 1
+                        && matches!(s.modal, Some(ModalKind::AiChat { seed_kural: Some(1) }))
+                });
+                assert_eq!(pre.current_kural.kural.number, 1);
+
+                handle.dispatch(BackendCommand::AskAiQuestion {
+                    query: query.to_string(),
+                    seed_kural: Some(1),
+                });
+                let ai_evt = rt.block_on(recv_until(&mut events, |e| {
+                    matches!(e, UiTransientEvent::AiAnswerReady(_))
+                }));
+                let Some(UiTransientEvent::AiAnswerReady(ans)) = ai_evt else {
+                    panic!("expected AiAnswerReady for age={age:?}, query={query:?}");
+                };
+                assert!(!ans.out_of_scope, "query={query:?}");
+                assert_eq!(ans.cited_kurals.len(), 1, "query={query:?}");
+                assert_eq!(ans.cited_kurals[0].kural.number, 128, "query={query:?}");
+
+                let post = handle.current_snapshot();
+                assert_eq!(
+                    post.current_kural.kural.number, 128,
+                    "age={age:?}, query={query:?}"
+                );
+                assert_eq!(
+                    post.modal,
+                    Some(ModalKind::AiChat {
+                        seed_kural: Some(128)
+                    }),
+                    "age={age:?}, query={query:?}"
+                );
+            }
+
+            handle.dispatch(BackendCommand::CloseModal);
+            let _ = wait_snapshot(&|s| s.modal.is_none());
+        }
+
+        // Exact Kural number gate in text search returns only #128 even with division filter set.
+        for search_query in ["128", "#128", "kural 128", "குறள் 128", "நூற்று இருபத்தெட்டு"] {
+            while events.try_recv().is_ok() {}
+            handle.dispatch(BackendCommand::SubmitTextSearch {
+                query: search_query.to_string(),
+                division_id: Some(2),
+            });
+            let search_evt = rt.block_on(recv_until(&mut events, |e| {
+                matches!(e, UiTransientEvent::SearchResultsReady(_))
+            }));
+            let Some(UiTransientEvent::SearchResultsReady(outcome)) = search_evt else {
+                panic!("expected SearchResultsReady for {search_query:?}");
+            };
+            assert_eq!(outcome.hits.len(), 1, "query={search_query:?}");
+            assert_eq!(outcome.hits[0].kural.number, 128, "query={search_query:?}");
+            assert_eq!(
+                outcome.hits[0].match_kind,
+                kural_core::SearchMatchKind::ExactNumber,
+                "query={search_query:?}"
+            );
+        }
 
         handle.shutdown();
     }

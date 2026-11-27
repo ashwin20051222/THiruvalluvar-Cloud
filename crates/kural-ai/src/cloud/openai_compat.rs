@@ -217,6 +217,81 @@ impl OpenAiCompatClient {
         let raw = extract_choice_content(&parsed).unwrap_or_default();
         Ok(clean_transcript_text(&raw))
     }
+
+    pub(crate) async fn transcribe_audio_nim(
+        &self,
+        key: &str,
+        model: &str,
+        api_base: &str,
+        pcm_16k: &[f32],
+        ui_lang: Language,
+    ) -> Result<String, ProviderCallError> {
+        if pcm_16k.is_empty() {
+            return Ok(String::new());
+        }
+        let wav_bytes = encode_pcm16k_f32_to_wav(pcm_16k);
+        let b64_wav = base64::engine::general_purpose::STANDARD.encode(&wav_bytes);
+        let url = format!("{}/chat/completions", api_base.trim_end_matches('/'));
+
+        let system_prompt = "You are a strict bilingual Tamil and English speech-to-text transcriber for a Thirukkural app. Output ONLY the exact spoken transcript with zero commentary. Normalize spoken Kural numbers cleanly as digits (e.g. குறள் 128 or Kural 128).";
+        let user_prompt = match ui_lang {
+            Language::Tamil => {
+                "Transcribe the spoken Tamil or English voice input verbatim. Write Tamil speech strictly in Tamil Unicode script (தமிழ்), not English phonetics, and normalize spoken Kural numbers as digits (e.g. குறள் 128). Output ONLY the transcript."
+            }
+            Language::English => STT_STRICT_PROMPT,
+        };
+
+        let payload = json!({
+            "model": model,
+            "messages": [
+                { "role": "system", "content": system_prompt },
+                {
+                    "role": "user",
+                    "content": [
+                        { "type": "text", "text": user_prompt },
+                        {
+                            "type": "input_audio",
+                            "input_audio": {
+                                "data": b64_wav,
+                                "format": "wav"
+                            }
+                        }
+                    ]
+                }
+            ],
+            "chat_template_kwargs": { "enable_thinking": false },
+            "temperature": 0.0,
+            "max_tokens": 160
+        });
+
+        let resp = self
+            .http
+            .post(&url)
+            .bearer_auth(key)
+            .header(reqwest::header::CONTENT_TYPE, "application/json")
+            .json(&payload)
+            .send()
+            .await
+            .map_err(|err| ProviderCallError::Transient {
+                status: err.status().map(|s| s.as_u16()),
+                detail: format!("nvidia_nim STT request failed: {err}"),
+            })?;
+
+        let status = resp.status();
+        let body = resp.text().await.unwrap_or_default();
+        if !status.is_success() {
+            return Err(classify_http_error(status, &body));
+        }
+
+        let parsed: Value =
+            serde_json::from_str(&body).map_err(|err| ProviderCallError::Transient {
+                status: Some(status.as_u16()),
+                detail: format!("nvidia_nim STT invalid JSON response: {err}"),
+            })?;
+
+        let raw = extract_choice_content(&parsed).unwrap_or_default();
+        Ok(clean_transcript_text(&raw))
+    }
 }
 
 fn should_retry_fallback_model(err: &ProviderCallError) -> bool {

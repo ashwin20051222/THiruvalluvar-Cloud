@@ -1,11 +1,18 @@
+use super::key_pool::mask_key;
 use super::openai_compat::strip_think_tags;
 use super::wav_encode::{decode_gemini_audio_b64, encode_pcm16k_f32_to_wav};
 use super::{ProviderCallError, STT_STRICT_PROMPT, classify_http_error, clean_transcript_text};
 use base64::Engine as _;
-use kural_core::{AgeGroup, CloudConfig, Language, normalize_nfc_trimmed};
+use kural_core::{AgeGroup, CloudConfig, Language, normalize_nfc_trimmed, sanitize_api_key};
 use serde_json::{Value, json};
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
 
 const GEMINI_FALLBACK_TTS_MODEL: &str = "gemini-2.5-flash-tts";
+
+fn sanitize_gemini_key(raw: &str) -> &str {
+    sanitize_api_key(raw)
+}
 
 /// Client for Google Gemini (`AI Studio` & `Vertex Express` `AQ.` keys) supporting reasoning, STT, and TTS.
 #[derive(Debug, Clone)]
@@ -16,6 +23,7 @@ pub(crate) struct GeminiClient {
     stt_model: String,
     reasoning_model: String,
     tts_model: String,
+    cached_bases: Arc<Mutex<HashMap<String, String>>>,
 }
 
 impl GeminiClient {
@@ -28,7 +36,15 @@ impl GeminiClient {
             stt_model: cfg.gemini_stt_model.clone(),
             reasoning_model: cfg.gemini_reasoning_model.clone(),
             tts_model: cfg.gemini_tts_model.clone(),
+            cached_bases: Arc::new(Mutex::new(HashMap::new())),
         }
+    }
+
+    pub(crate) fn clear_cached_bases(&self) {
+        self.cached_bases
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clear();
     }
 
     pub(crate) async fn transcribe_audio(
@@ -184,43 +200,98 @@ impl GeminiClient {
         Ok(cleaned)
     }
 
+    fn cache_base(&self, key: &str, base: &str) {
+        self.cached_bases
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .insert(key.to_string(), base.to_string());
+    }
+
     async fn post_generate_content(
         &self,
         key: &str,
         model: &str,
         payload: &Value,
     ) -> Result<Value, ProviderCallError> {
-        let vertex_base = self.vertex_api_base.trim_end_matches('/');
+        let key = sanitize_gemini_key(key);
         let studio_base = self.api_base.trim_end_matches('/');
+        let vertex_base = self.vertex_api_base.trim_end_matches('/');
 
-        if key.starts_with("AQ.") && !vertex_base.is_empty() {
-            let vertex_url = format!("{vertex_base}/models/{model}:generateContent");
-            match self.send_gemini_post(&vertex_url, key, payload).await {
+        let cached = self
+            .cached_bases
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(key)
+            .cloned();
+        if let Some(cached_base) = cached {
+            let cached_url = format!("{cached_base}/models/{model}:generateContent");
+            match self.send_gemini_post(&cached_url, key, payload).await {
                 Ok(v) => return Ok(v),
-                Err(err)
-                    if matches!(err.status_code(), Some(404 | 400 | 401 | 403))
-                        && !studio_base.is_empty()
-                        && studio_base != vertex_base =>
-                {
+                Err(err) if err.status_code() == Some(403) => {
                     tracing::debug!(
-                        status = ?err.status_code(),
+                        key = %mask_key(key),
                         model,
-                        "Vertex Express endpoint rejected AQ. key; retrying AI Studio endpoint"
+                        cached_base,
+                        "cached Gemini base returned HTTP 403; evicting cache and falling back to discovery"
                     );
-                    let studio_url = format!("{studio_base}/models/{model}:generateContent");
-                    return self.send_gemini_post(&studio_url, key, payload).await;
+                    self.cached_bases
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .remove(key);
                 }
-                Err(err) => return Err(err),
+                Err(err) => {
+                    log_aq_401_if_applicable(key, model, &err);
+                    return Err(err);
+                }
             }
         }
 
-        let base = if !studio_base.is_empty() {
+        let primary_base = if !studio_base.is_empty() {
             studio_base
         } else {
             vertex_base
         };
-        let url = format!("{base}/models/{model}:generateContent");
-        self.send_gemini_post(&url, key, payload).await
+        if primary_base.is_empty() {
+            return Err(ProviderCallError::BadRequest {
+                status: 400,
+                detail: "Gemini API base URL is not configured".to_string(),
+            });
+        }
+
+        let primary_url = format!("{primary_base}/models/{model}:generateContent");
+        match self.send_gemini_post(&primary_url, key, payload).await {
+            Ok(v) => {
+                self.cache_base(key, primary_base);
+                Ok(v)
+            }
+            Err(err) => {
+                if key.starts_with("AQ.")
+                    && err.status_code() == Some(403)
+                    && primary_base == studio_base
+                    && !vertex_base.is_empty()
+                    && vertex_base != studio_base
+                {
+                    tracing::debug!(
+                        key = %mask_key(key),
+                        model,
+                        "AI Studio returned HTTP 403 for AQ. key; retrying Vertex Express endpoint"
+                    );
+                    let vertex_url = format!("{vertex_base}/models/{model}:generateContent");
+                    return match self.send_gemini_post(&vertex_url, key, payload).await {
+                        Ok(v) => {
+                            self.cache_base(key, vertex_base);
+                            Ok(v)
+                        }
+                        Err(vertex_err) => {
+                            log_aq_401_if_applicable(key, model, &vertex_err);
+                            Err(vertex_err)
+                        }
+                    };
+                }
+                log_aq_401_if_applicable(key, model, &err);
+                Err(err)
+            }
+        }
     }
 
     async fn send_gemini_post(
@@ -229,6 +300,7 @@ impl GeminiClient {
         key: &str,
         payload: &Value,
     ) -> Result<Value, ProviderCallError> {
+        let key = sanitize_gemini_key(key);
         let resp = self
             .http
             .post(url)
@@ -252,6 +324,21 @@ impl GeminiClient {
             status: Some(status.as_u16()),
             detail: format!("Gemini invalid JSON response: {err}"),
         })
+    }
+}
+
+fn log_aq_401_if_applicable(key: &str, model: &str, err: &ProviderCallError) {
+    if key.starts_with("AQ.")
+        && let ProviderCallError::AuthError { status: 401, detail } = err
+        && detail
+            .to_ascii_lowercase()
+            .contains("access_token_type_unsupported")
+    {
+        tracing::warn!(
+            key = %mask_key(key),
+            model,
+            "Gemini AQ. key rejected (HTTP 401 ACCESS_TOKEN_TYPE_UNSUPPORTED) — re-copy verbatim using the Copy Key button in Google AI Studio into ~/.config/thiruvalluvar-ai-pro/secrets.toml"
+        );
     }
 }
 

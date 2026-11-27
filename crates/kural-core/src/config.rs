@@ -113,9 +113,15 @@ fn non_empty_env_string(key: &str) -> Option<String> {
     std::env::var(key).ok().filter(|v| !v.trim().is_empty())
 }
 
+/// Strip surrounding whitespace and matching/stray single or double quotes from an API key.
+#[must_use]
+pub fn sanitize_api_key(raw: &str) -> &str {
+    raw.trim().trim_matches('"').trim_matches('\'').trim()
+}
+
 /// Mask an API key for safe logging, keeping only the first 10 and last 4 characters.
 pub fn mask_api_key(key: &str) -> String {
-    let trimmed = key.trim();
+    let trimmed = sanitize_api_key(key);
     let char_count = trimmed.chars().count();
     if char_count <= 10 {
         return "***".to_string();
@@ -126,6 +132,27 @@ pub fn mask_api_key(key: &str) -> String {
         .skip(char_count.saturating_sub(4))
         .collect();
     format!("{prefix}...{suffix}")
+}
+
+/// Return the default Pro secrets path (`$XDG_CONFIG_HOME/thiruvalluvar-ai-pro/secrets.toml`
+/// or `$HOME/.config/thiruvalluvar-ai-pro/secrets.toml`), never reading legacy `thiruvalluvar-ai/`.
+#[must_use]
+pub fn default_pro_secrets_path() -> Option<PathBuf> {
+    ConfigEnv::from_process().xdg_secrets_file()
+}
+
+/// Clone `base`, merge `[cloud]` overrides and keys from `path`, and normalize all key lists.
+pub fn load_cloud_secrets_patch_file(
+    path: &Path,
+    base: &CloudConfig,
+) -> Result<CloudConfig, CoreError> {
+    let mut updated = base.clone();
+    merge_secrets_file(&mut updated, path)?;
+    normalize_key_list(&mut updated.nvidia_nim_api_keys);
+    normalize_key_list(&mut updated.gemini_api_keys);
+    normalize_key_list(&mut updated.opencode_api_keys);
+    normalize_key_list(&mut updated.openrouter_api_keys);
+    Ok(updated)
 }
 
 /// Top-level application configuration loaded from `config.toml` and cloud secret overlays.
@@ -692,6 +719,7 @@ pub struct CloudConfig {
     pub nvidia_nim_api_base: String,
     pub nvidia_nim_model: String,
     pub nvidia_nim_fallback_model: String,
+    pub nvidia_nim_stt_model: String,
     pub nvidia_nim_api_keys: Vec<String>,
     pub gemini_api_base: String,
     pub gemini_vertex_api_base: String,
@@ -724,6 +752,7 @@ impl Default for CloudConfig {
             nvidia_nim_api_base: "https://integrate.api.nvidia.com/v1".into(),
             nvidia_nim_model: "nvidia/nemotron-3-ultra-550b-a55b".into(),
             nvidia_nim_fallback_model: "nvidia/llama-3.3-nemotron-super-49b-v1.5".into(),
+            nvidia_nim_stt_model: "nvidia/nemotron-3-nano-omni-30b-a3b-reasoning".into(),
             nvidia_nim_api_keys: Vec::new(),
             gemini_api_base: "https://generativelanguage.googleapis.com/v1beta".into(),
             gemini_vertex_api_base: "https://aiplatform.googleapis.com/v1/publishers/google".into(),
@@ -755,6 +784,7 @@ impl fmt::Debug for CloudConfig {
             .field("nvidia_nim_api_base", &self.nvidia_nim_api_base)
             .field("nvidia_nim_model", &self.nvidia_nim_model)
             .field("nvidia_nim_fallback_model", &self.nvidia_nim_fallback_model)
+            .field("nvidia_nim_stt_model", &self.nvidia_nim_stt_model)
             .field("nvidia_nim_api_keys", &mask_list(&self.nvidia_nim_api_keys))
             .field("gemini_api_base", &self.gemini_api_base)
             .field("gemini_vertex_api_base", &self.gemini_vertex_api_base)
@@ -794,7 +824,9 @@ impl CloudConfig {
 
     /// Return `true` if at least one cloud STT provider has an API key configured.
     pub fn has_stt_key(&self) -> bool {
-        !self.gemini_api_keys.is_empty() || !self.openrouter_api_keys.is_empty()
+        !self.gemini_api_keys.is_empty()
+            || !self.nvidia_nim_api_keys.is_empty()
+            || !self.openrouter_api_keys.is_empty()
     }
 
     /// Return `true` if at least one cloud TTS provider has an API key configured.
@@ -821,6 +853,7 @@ struct CloudSecretsPatch {
     nvidia_nim_api_base: Option<String>,
     nvidia_nim_model: Option<String>,
     nvidia_nim_fallback_model: Option<String>,
+    nvidia_nim_stt_model: Option<String>,
     nvidia_nim_api_keys: Option<Vec<String>>,
     gemini_api_base: Option<String>,
     gemini_vertex_api_base: Option<String>,
@@ -864,6 +897,9 @@ impl CloudSecretsPatch {
         }
         if let Some(v) = &self.nvidia_nim_fallback_model {
             cloud.nvidia_nim_fallback_model.clone_from(v);
+        }
+        if let Some(v) = &self.nvidia_nim_stt_model {
+            cloud.nvidia_nim_stt_model.clone_from(v);
         }
         if let Some(keys) = &self.nvidia_nim_api_keys {
             cloud.nvidia_nim_api_keys.extend(keys.iter().cloned());
@@ -976,7 +1012,7 @@ fn extend_csv_keys(target: &mut Vec<String>, raw: Option<&str>) {
         return;
     };
     for part in raw.split(',') {
-        let trimmed = part.trim();
+        let trimmed = sanitize_api_key(part);
         if !trimmed.is_empty() {
             target.push(trimmed.to_string());
         }
@@ -987,7 +1023,7 @@ fn normalize_key_list(keys: &mut Vec<String>) {
     let mut seen = HashSet::new();
     let mut normalized = Vec::with_capacity(keys.len());
     for key in keys.drain(..) {
-        let trimmed = key.trim();
+        let trimmed = sanitize_api_key(&key);
         if trimmed.is_empty() {
             continue;
         }
@@ -1482,5 +1518,36 @@ mod tests {
         assert!(dbg.contains("gem_secret...8888"));
         assert!(dbg.contains("oc_secret_...7777"));
         assert!(dbg.contains("or_secret_...6666"));
+    }
+
+    #[test]
+    fn sanitize_and_load_cloud_secrets_patch_file_strips_quotes_and_whitespace() {
+        assert_eq!(sanitize_api_key(" \"AQ.TestKey1234\" "), "AQ.TestKey1234");
+        assert_eq!(sanitize_api_key("  'AIzaTest1234'  "), "AIzaTest1234");
+        assert_eq!(sanitize_api_key("  \"\"  "), "");
+
+        let dir = TempDir::new().expect("tempdir");
+        let secrets_path = dir.path().join("secrets.toml");
+        fs::write(
+            &secrets_path,
+            "[cloud]\n\
+             gemini_api_keys = [\" \\\"AQ.TestKey1234\\\" \", \"'AIzaTest1234'\", \"AQ.TestKey1234\", \"\"]\n\
+             nvidia_nim_api_keys = [\" 'nim-test-1111' \"]\n",
+        )
+        .unwrap();
+
+        let base = CloudConfig::default();
+        let patched = load_cloud_secrets_patch_file(&secrets_path, &base).expect("load patch");
+        assert_eq!(
+            patched.gemini_api_keys,
+            vec!["AQ.TestKey1234", "AIzaTest1234"]
+        );
+        assert_eq!(patched.nvidia_nim_api_keys, vec!["nim-test-1111"]);
+
+        if let Some(pro_path) = default_pro_secrets_path() {
+            let s = pro_path.to_string_lossy();
+            assert!(s.ends_with("thiruvalluvar-ai-pro/secrets.toml"));
+            assert!(!s.contains("/thiruvalluvar-ai/secrets.toml"));
+        }
     }
 }

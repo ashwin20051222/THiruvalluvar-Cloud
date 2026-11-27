@@ -1,3 +1,4 @@
+use kural_core::sanitize_api_key;
 use std::fmt;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -73,8 +74,30 @@ impl fmt::Debug for MultiKeyPool {
     }
 }
 
+fn build_entries(keys: Vec<String>) -> Vec<KeyEntry> {
+    let mut entries = Vec::new();
+    for raw in keys {
+        let trimmed = sanitize_api_key(&raw);
+        if trimmed.is_empty() {
+            continue;
+        }
+        if entries.iter().any(|e: &KeyEntry| e.secret == trimmed) {
+            continue;
+        }
+        entries.push(KeyEntry {
+            masked: mask_key(trimmed),
+            secret: trimmed.to_string(),
+            cooldown_until: None,
+            disabled: false,
+            failures: 0,
+            successes: 0,
+        });
+    }
+    entries
+}
+
 impl MultiKeyPool {
-    /// Create a key pool for `provider`, trimming blank entries and masking secrets for logging.
+    /// Create a key pool for `provider`, sanitizing, deduplicating, and masking secrets for logging.
     #[must_use]
     pub fn new(
         provider: &'static str,
@@ -82,24 +105,7 @@ impl MultiKeyPool {
         key_cooldown: Duration,
         quota_cooldown: Duration,
     ) -> Self {
-        let mut entries = Vec::new();
-        for raw in keys {
-            let trimmed = raw.trim();
-            if trimmed.is_empty() {
-                continue;
-            }
-            if entries.iter().any(|e: &KeyEntry| e.secret == trimmed) {
-                continue;
-            }
-            entries.push(KeyEntry {
-                masked: mask_key(trimmed),
-                secret: trimmed.to_string(),
-                cooldown_until: None,
-                disabled: false,
-                failures: 0,
-                successes: 0,
-            });
-        }
+        let entries = build_entries(keys);
 
         Self {
             inner: Arc::new(Mutex::new(PoolState {
@@ -110,6 +116,18 @@ impl MultiKeyPool {
                 quota_cooldown,
             })),
         }
+    }
+
+    /// Replace all keys in this pool, sanitizing, deduplicating, resetting the round-robin cursor,
+    /// and clearing any prior session disablement or cooldowns.
+    pub fn replace_keys(&self, keys: Vec<String>) {
+        let entries = build_entries(keys);
+        let mut state = self
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        state.entries = entries;
+        state.next_index = 0;
     }
 
     /// Return all currently healthy keys ordered round-robin from `next_index`, advancing the cursor.
@@ -398,6 +416,46 @@ mod tests {
         assert!(!lease_dbg.contains(secret));
         assert!(!lease_dbg.contains("SUPERSECRET"));
         assert!(!pool.masked_keys()[0].contains("SUPERSECRET"));
+    }
+
+    #[test]
+    fn replace_keys_sanitizes_quotes_resets_cursor_and_recovers_disabled_slots() {
+        let pool = MultiKeyPool::new(
+            "gemini",
+            vec![
+                " \"AQ.TestKey1234\" ".to_string(),
+                " 'AIzaTest1234' ".to_string(),
+                "AQ.TestKey1234".to_string(),
+                "  \"\"  ".to_string(),
+            ],
+            Duration::from_secs(60),
+            Duration::from_secs(300),
+        );
+        assert_eq!(pool.total_keys(), 2);
+
+        let initial = pool.acquire_all_healthy_order();
+        assert_eq!(initial[0].secret, "AQ.TestKey1234");
+        assert_eq!(initial[1].secret, "AIzaTest1234");
+
+        // Disable key 0 (401) and cool down key 1 (429).
+        pool.record_failure(0, KeyFailureKind::AuthError, "HTTP 401");
+        pool.record_failure(1, KeyFailureKind::RateLimited, "HTTP 429");
+        assert_eq!(pool.available_keys(), 0);
+        assert!(pool.acquire_all_healthy_order().is_empty());
+
+        // Hot-reload replacement restores availability and resets next_index to 0.
+        pool.replace_keys(vec![
+            " 'AQ.TestKey1234' ".to_string(),
+            " \"AIzaTest9999\" ".to_string(),
+        ]);
+        assert_eq!(pool.total_keys(), 2);
+        assert_eq!(pool.available_keys(), 2);
+
+        let reloaded = pool.acquire_all_healthy_order();
+        assert_eq!(reloaded.len(), 2);
+        assert_eq!(reloaded[0].index, 0);
+        assert_eq!(reloaded[0].secret, "AQ.TestKey1234");
+        assert_eq!(reloaded[1].secret, "AIzaTest9999");
     }
 }
 

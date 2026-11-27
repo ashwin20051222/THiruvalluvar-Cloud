@@ -204,6 +204,32 @@ pub fn is_likely_question(raw: &str) -> bool {
         return true;
     }
 
+    const EXPLANATION_REQUEST_WORDS: &[&str] = &[
+        "meaning",
+        "explanation",
+        "commentary",
+        "பொருள்",
+        "உரை",
+        "கருத்து",
+    ];
+    let is_static_meaning_or_commentary_cmd = matches!(
+        words.as_slice(),
+        ["meaning"]
+            | ["read", "meaning"]
+            | ["speak", "meaning"]
+            | ["english", "commentary"]
+            | ["பொருள்"]
+            | ["பொருள்", "வாசி"]
+            | ["பொருள்", "படி"]
+            | ["ஆங்கில", "உரை"]
+    );
+    if words.len() >= 2
+        && !is_static_meaning_or_commentary_cmd
+        && words.iter().any(|w| EXPLANATION_REQUEST_WORDS.contains(w))
+    {
+        return true;
+    }
+
     if nfc.ends_with('?') && words.len() >= 2 {
         let is_nav = matches!(first, "open" | "show" | "go" | "திற" | "காட்டு");
         if !is_nav {
@@ -1184,6 +1210,35 @@ fn is_polite_or_connector(tok: &str) -> bool {
     )
 }
 
+fn is_kural_question_tail(tok: &str) -> bool {
+    matches!(
+        tok,
+        "meaning"
+            | "explain"
+            | "explanation"
+            | "story"
+            | "moral"
+            | "commentary"
+            | "பொருள்"
+            | "விளக்கம்"
+            | "விளக்கு"
+            | "கதை"
+            | "கருத்து"
+            | "உரை"
+            | "என்ன"
+            | "சொல்லு"
+            | "பற்றி"
+            | "குறித்து"
+    )
+}
+
+fn is_kural_question_prefix(tok: &str) -> bool {
+    matches!(
+        tok,
+        "explain" | "what" | "is" | "the" | "meaning" | "of" | "tell" | "me"
+    )
+}
+
 /// Extract an anchored Kural, anchored Adhikaram, or bare standalone number from `raw`.
 pub fn extract_anchored_number(raw: &str) -> Option<AnchoredNumber> {
     let nfc = normalize_nfc_trimmed(raw);
@@ -1241,19 +1296,24 @@ pub fn extract_anchored_number(raw: &str) -> Option<AnchoredNumber> {
             {
                 return Some(AnchoredNumber::Kural(n));
             }
-            // Pre-nominal ordinal/number: "481st kural", "முதல் குறள்", "42 வது குறள் படி"
-            let tail_ok = tokens[i + 1..]
-                .iter()
-                .all(|t| is_polite_or_connector(t) || is_nav_number_anchor(t));
+            // Pre-nominal ordinal/number: "481st kural", "முதல் குறள்", "42 வது குறள் படி",
+            // "128 வது குறள் பொருள்", "128th kural meaning", "explain 128th kural"
+            let tail_ok = tokens[i + 1..].iter().all(|t| {
+                is_polite_or_connector(t)
+                    || is_nav_number_anchor(t)
+                    || is_kural_question_tail(t)
+            });
             if tail_ok {
                 for start in 0..i {
                     if let Some((n, consumed)) =
                         parse_number_span_with_opts(&tokens[start..i], true)
                         && start + consumed == i
                     {
-                        let prefix_ok = tokens[..start]
-                            .iter()
-                            .all(|t| is_polite_or_connector(t) || is_nav_number_anchor(t));
+                        let prefix_ok = tokens[..start].iter().all(|t| {
+                            is_polite_or_connector(t)
+                                || is_nav_number_anchor(t)
+                                || is_kural_question_prefix(t)
+                        });
                         if prefix_ok {
                             return Some(AnchoredNumber::Kural(n));
                         }
@@ -1292,6 +1352,265 @@ pub fn extract_anchored_number(raw: &str) -> Option<AnchoredNumber> {
             }
             if idx == 0 && consumed == tokens.len() {
                 return Some(AnchoredNumber::Bare(n));
+            }
+        }
+    }
+
+    None
+}
+
+fn is_question_explanation_anchor(tok: &str) -> bool {
+    matches!(
+        tok,
+        "explain"
+            | "explanation"
+            | "meaning"
+            | "commentary"
+            | "story"
+            | "moral"
+            | "tell"
+            | "what"
+            | "விளக்கு"
+            | "விளக்குக"
+            | "விளக்கம்"
+            | "விளக்கவும்"
+            | "பொருள்"
+            | "உரை"
+            | "கதை"
+            | "கருத்து"
+    )
+}
+
+fn is_backward_question_anchor(tok: &str) -> bool {
+    matches!(
+        tok,
+        "meaning"
+            | "explanation"
+            | "commentary"
+            | "விளக்கம்"
+            | "பொருள்"
+            | "உரை"
+            | "கருத்து"
+    )
+}
+
+fn is_question_connector(tok: &str) -> bool {
+    matches!(
+        tok,
+        "of" | "is"
+            | "me"
+            | "about"
+            | "for"
+            | "the"
+            | "number"
+            | "no"
+            | "எண்"
+            | "நம்பர்"
+            | "இன்"
+            | "குறித்து"
+            | "பற்றி"
+            | "பற்றிய"
+            | "என்ன"
+            | "please"
+            | "kindly"
+            | "தயவுசெய்து"
+            | "கூறு"
+            | "கூறுக"
+            | "சொல்"
+            | "சொல்லு"
+            | "சொல்லுங்கள்"
+    )
+}
+
+fn is_question_tail_token(tok: &str) -> bool {
+    is_question_connector(tok)
+        || matches!(
+            tok,
+            "explain"
+                | "explanation"
+                | "meaning"
+                | "commentary"
+                | "விளக்கு"
+                | "விளக்குக"
+                | "விளக்கம்"
+                | "விளக்கவும்"
+                | "பொருள்"
+                | "உரை"
+                | "கருத்து"
+                | "in"
+                | "tamil"
+                | "english"
+                | "தமிழ்"
+                | "ஆங்கிலம்"
+                | "parimel"
+                | "parimelazhagar"
+                | "muva"
+                | "solomon"
+                | "kalaignar"
+                | "பரிமேலழகர்"
+                | "சாலமன்"
+                | "கலைஞர்"
+        )
+}
+
+fn has_non_kural_numeric_context(nfc: &str, norm: &str, tokens: &[&str], has_explicit_kural_prefix: bool) -> bool {
+    if nfc.contains('₹') || nfc.contains('$') || nfc.contains('%') {
+        return true;
+    }
+
+    // Meta-corpus queries about total count of Kurals / Chapters.
+    if norm.contains("why are there")
+        || norm.contains("how many")
+        || norm.contains("total kurals")
+        || norm.contains("total chapters")
+        || norm.contains("எத்தனை")
+        || norm.contains("மொத்த குறள்கள்")
+    {
+        return true;
+    }
+    for win in tokens.windows(2) {
+        if matches!(
+            (win[0], win[1]),
+            ("1330", "kurals" | "couplets" | "குறள்கள்")
+                | ("133", "chapters" | "adhikarams" | "அதிகாரங்கள்")
+        ) {
+            return true;
+        }
+    }
+
+    // Currency, structural legal/technical refs, temporal/unit nouns.
+    if tokens.iter().any(|t| {
+        matches!(
+            *t,
+            "year"
+                | "years"
+                | "rupee"
+                | "rupees"
+                | "dollar"
+                | "dollars"
+                | "ரூபாய்"
+                | "rs"
+                | "inr"
+                | "usd"
+                | "article"
+                | "section"
+                | "percent"
+                | "feet"
+                | "foot"
+                | "http"
+                | "windows"
+                | "version"
+        )
+    }) {
+        return true;
+    }
+
+    // "in YYYY" or bare 4-digit year >= 1900 unless explicitly prefixed with kural/couplet/#.
+    for (idx, &tok) in tokens.iter().enumerate() {
+        if tok == "in"
+            && let Some(&next) = tokens.get(idx + 1)
+            && let Some(val) = parse_digit_token(next)
+            && val >= 1900
+        {
+            return true;
+        }
+        if !has_explicit_kural_prefix
+            && let Some(val) = parse_digit_token(tok)
+            && val >= 1900
+        {
+            return true;
+        }
+    }
+
+    false
+}
+
+/// Extract an exact Kural or Adhikaram number from both imperative commands and natural-language
+/// question/explanation requests (such as `"explain 128"`, `"meaning of 128"`, `"128 பொருள்"`),
+/// while rejecting arithmetic, years `>= 1900`, currency, articles, and meta-corpus counts.
+pub fn extract_question_kural_number(raw: &str) -> Option<AnchoredNumber> {
+    let nfc = normalize_nfc_trimmed(raw);
+    if nfc.is_empty()
+        || nfc.contains('*')
+        || nfc.contains('+')
+        || nfc.contains('/')
+        || nfc.contains('=')
+    {
+        return None;
+    }
+
+    let has_hash_prefix = nfc
+        .split_whitespace()
+        .any(|w| w.starts_with('#') && w.len() > 1);
+    let norm = normalize_for_matching(&nfc);
+    let tokens: Vec<&str> = norm.split_whitespace().collect();
+    if tokens.is_empty() {
+        return None;
+    }
+
+    let has_explicit_kural_prefix = has_hash_prefix
+        || tokens.iter().any(|t| {
+            matches!(
+                *t,
+                "kural" | "couplet" | "thirukkural" | "குறள்" | "திருக்குறள்"
+            )
+        });
+
+    if has_non_kural_numeric_context(&nfc, &norm, &tokens, has_explicit_kural_prefix) {
+        return None;
+    }
+
+    if let Some(anchored) = extract_anchored_number(raw) {
+        return Some(anchored);
+    }
+
+    // Question/explanation phrasing without an explicit "kural" keyword:
+    // e.g. "explain 128", "explain #128", "explain one twenty eight", "meaning of 128",
+    // "what is 128", "128 meaning", "128 பொருள்", "128 விளக்கம்", "விளக்கு 128", "பொருள் 128".
+    for i in 0..tokens.len() {
+        if !is_question_explanation_anchor(tokens[i]) {
+            continue;
+        }
+
+        // Forward: anchor [connectors/anchors...] <number> [allowed tail...]
+        let mut j = i + 1;
+        while j < tokens.len()
+            && (is_question_connector(tokens[j]) || is_question_explanation_anchor(tokens[j]))
+        {
+            j += 1;
+        }
+        if j < tokens.len()
+            && let Some((n, consumed)) = parse_number_span_with_opts(&tokens[j..], true)
+        {
+            let prefix_ok = tokens[..i]
+                .iter()
+                .all(|t| is_question_connector(t) || is_question_explanation_anchor(t));
+            let tail_ok = tokens[j + consumed..]
+                .iter()
+                .all(|t| is_question_tail_token(t));
+            if prefix_ok && tail_ok && (n < 1900 || has_explicit_kural_prefix) {
+                return Some(AnchoredNumber::Kural(n));
+            }
+        }
+
+        // Backward: [prefix...] <number> [connectors...] anchor [allowed tail...]
+        let tail_ok = is_backward_question_anchor(tokens[i])
+            && tokens[i + 1..]
+                .iter()
+                .all(|t| is_question_tail_token(t));
+        if tail_ok {
+            for start in 0..i {
+                if let Some((n, consumed)) = parse_number_span_with_opts(&tokens[start..i], true) {
+                    let mid_ok = tokens[start + consumed..i]
+                        .iter()
+                        .all(|t| is_question_connector(t));
+                    let prefix_ok = tokens[..start]
+                        .iter()
+                        .all(|t| is_question_connector(t) || is_question_explanation_anchor(t));
+                    if prefix_ok && mid_ok && (n < 1900 || has_explicit_kural_prefix) {
+                        return Some(AnchoredNumber::Kural(n));
+                    }
+                }
             }
         }
     }
@@ -1687,5 +2006,138 @@ mod tests {
         assert_eq!(parse_spoken_kural_number("ஒன் டவென்டிி எயிட்"), Some(128));
         assert_eq!(parse_spoken_kural_number("குறள்் 128"), Some(128));
         assert_eq!(parse_spoken_kural_number("நூூற்று இருபத்தெட்டு"), Some(128));
+    }
+
+    #[test]
+    fn question_kural_extraction_handles_imperatives_questions_ordinals_and_rejections() {
+        // Direct imperative requests must NOT be swallowed by is_likely_question.
+        for cmd in ["tell me kural 128", "tell me 128", "tell me குறள் 128"] {
+            assert!(
+                !is_likely_question(cmd),
+                "imperative '{cmd}' must not be marked as question"
+            );
+            assert_eq!(
+                extract_anchored_number(cmd),
+                Some(AnchoredNumber::Kural(128)),
+                "extract_anchored_number failed for '{cmd}'"
+            );
+            assert_eq!(
+                parse_spoken_kural_number(cmd),
+                Some(128),
+                "parse_spoken_kural_number failed for '{cmd}'"
+            );
+        }
+
+        // Genuine questions must still return is_likely_question == true.
+        for q in [
+            "Tell me about Thiruvalluvar",
+            "what is kural 128?",
+            "explain kural 128",
+            "குறள் 128 விளக்கம்",
+            "why are there 1330 kurals",
+            "குறள் எண் 128 பொருள்",
+            "128 வது குறள் பொருள்",
+            "128th kural meaning",
+        ] {
+            assert!(is_likely_question(q), "expected question for '{q}'");
+        }
+        assert_eq!(parse_spoken_kural_number("explain kural 128"), None);
+
+        // Pre-nominal Kural anchors (spaced and unspaced) with optional question prefix/tail.
+        for ordinal in [
+            "128 வது குறள்",
+            "128வது குறள்",
+            "128 வது குறள் பொருள்",
+            "128th kural meaning",
+            "128வது குறள் விளக்கம்",
+            "explain 128th kural",
+        ] {
+            assert_eq!(
+                extract_anchored_number(ordinal),
+                Some(AnchoredNumber::Kural(128)),
+                "extract_anchored_number failed on '{ordinal}'"
+            );
+        }
+
+        // extract_question_kural_number across all exact Kural #128 phrasings.
+        for phrase in [
+            "128",
+            "#128",
+            "kural 128",
+            "tell me kural 128",
+            "explain kural 128",
+            "குறள் 128",
+            "128 வது குறள்",
+            "128வது குறள்",
+            "128 வது குறள் பொருள்",
+            "128th kural meaning",
+            "128வது குறள் விளக்கம்",
+            "explain 128th kural",
+            "குறள் எண் 128 பொருள்",
+            "நூற்று இருபத்தெட்டு",
+            "one hundred twenty eight",
+            "one twenty eight",
+            "explain 128",
+            "explain #128",
+            "explain one twenty eight",
+            "explain one hundred twenty eight",
+            "meaning of 128",
+            "what is 128",
+            "128 meaning",
+            "128 பொருள்",
+            "128 விளக்கம்",
+            "விளக்கு 128",
+            "பொருள் 128",
+        ] {
+            let extracted = extract_question_kural_number(phrase);
+            assert!(
+                matches!(
+                    extracted,
+                    Some(AnchoredNumber::Kural(128) | AnchoredNumber::Bare(128))
+                ),
+                "extract_question_kural_number failed on '{phrase}': got {extracted:?}"
+            );
+        }
+
+        // Out-of-range explicit numbers in questions remain surfaced for range errors.
+        assert_eq!(
+            extract_question_kural_number("explain 0"),
+            Some(AnchoredNumber::Kural(0))
+        );
+        assert_eq!(
+            extract_question_kural_number("explain 1331"),
+            Some(AnchoredNumber::Kural(1331))
+        );
+        assert_eq!(
+            extract_question_kural_number("குறள் எண் 1500 பொருள்"),
+            Some(AnchoredNumber::Kural(1500))
+        );
+
+        // Arithmetic, years, currency, articles, meta-corpus counts, and story phrases must reject.
+        for rejected in [
+            "42 * 10",
+            "What is 42 * 10?",
+            "10 + 20",
+            "100 / 5",
+            "x = 128",
+            "year 2026",
+            "in 2026",
+            "2026",
+            "what happened in 2025",
+            "500 rupees",
+            "100 dollars",
+            "500 ரூபாய்",
+            "Article 370",
+            "why are there 1330 kurals",
+            "how many kurals",
+            "total kurals",
+            "tell me one story",
+        ] {
+            assert_eq!(
+                extract_question_kural_number(rejected),
+                None,
+                "expected None for '{rejected}'"
+            );
+        }
     }
 }

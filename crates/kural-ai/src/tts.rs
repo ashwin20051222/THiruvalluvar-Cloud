@@ -22,6 +22,8 @@ use tokio_util::sync::CancellationToken;
 
 /// Silent pause duration inserted between consecutive top-level chunks (e.g., couplet and explanation).
 pub const COUPLET_PAUSE_MS: u32 = 350;
+/// Silent pause duration inserted between consecutive chunks synthesized via Cloud Neural TTS.
+pub const CLOUD_COUPLET_PAUSE_MS: u32 = 450;
 /// Silent pause duration inserted between consecutive newline-separated lines within a chunk.
 pub const LINE_PAUSE_MS: u32 = 150;
 
@@ -759,6 +761,7 @@ pub struct SpeechEngine {
     active_tts_model_fingerprint: u64,
     skip_local_onnx: bool,
     cloud: Option<Arc<CloudRouter>>,
+    last_tts_provider: String,
 }
 
 impl fmt::Debug for SpeechEngine {
@@ -834,6 +837,16 @@ impl SpeechEngine {
         cloud: Option<Arc<CloudRouter>>,
         skip_local_onnx: bool,
     ) -> Result<Self, AiError> {
+        let initial_tts_provider = if cloud
+            .as_ref()
+            .is_some_and(|c| c.has_tts_provider() && c.available_gemini_keys() > 0)
+        {
+            "gemini".to_string()
+        } else if espeak_bin.is_some() {
+            "espeak-ng".to_string()
+        } else {
+            "unavailable".to_string()
+        };
         let mut engine = Self {
             models_dir: models_dir.to_path_buf(),
             ai_cfg: ai_cfg.clone(),
@@ -846,6 +859,7 @@ impl SpeechEngine {
             active_tts_model_fingerprint: 0,
             skip_local_onnx,
             cloud,
+            last_tts_provider: initial_tts_provider,
         };
         engine.ensure_language(initial_lang)?;
         Ok(engine)
@@ -859,22 +873,31 @@ impl SpeechEngine {
         self.cloud.as_ref().is_some_and(|c| c.has_tts_provider())
     }
 
+    fn has_healthy_cloud_tts(&self) -> bool {
+        self.cloud
+            .as_ref()
+            .is_some_and(|c| c.has_tts_provider() && c.available_gemini_keys() > 0)
+    }
+
     fn compute_active_tts_fingerprint(&self, lang: Language) -> u64 {
         let model_fp = compute_tts_model_fingerprint(&self.models_dir, lang);
         let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
-        hash = fnv1a_update(hash, self.tts_backend_name().as_bytes());
-        if let Some(cloud) = &self.cloud
-            && cloud.has_tts_provider()
+        let backend = self.tts_backend_name();
+        let provider = self.active_tts_provider();
+        hash = fnv1a_update(hash, backend.as_bytes());
+        hash = fnv1a_update(hash, provider.as_bytes());
+        if backend == "cloud-gemini-tts"
+            && let Some(cloud) = &self.cloud
         {
             hash = fnv1a_update(hash, cloud.config().gemini_tts_model.as_bytes());
         }
         fnv1a_update(hash, &model_fp.to_le_bytes())
     }
 
-    /// Return the fingerprint identifying the currently loaded TTS backend + model for the active language.
+    /// Return the fingerprint identifying the currently active TTS backend + model for the active language.
     #[must_use]
     pub fn active_tts_model_fingerprint(&self) -> u64 {
-        self.active_tts_model_fingerprint
+        self.compute_active_tts_fingerprint(self.active_lang)
     }
 
     /// Ensure `lang` is the sole resident language pair, dropping the previous language first.
@@ -970,7 +993,7 @@ impl SpeechEngine {
     /// Return the active TTS backend name (`"cloud-gemini-tts"`, `"sherpa-vits"`, `"espeak-ng"`, or `"unavailable"`).
     #[must_use]
     pub fn tts_backend_name(&self) -> &'static str {
-        if self.has_cloud_tts() {
+        if self.has_healthy_cloud_tts() {
             "cloud-gemini-tts"
         } else if self.tts.is_some() {
             "sherpa-vits"
@@ -998,12 +1021,21 @@ impl SpeechEngine {
     /// Return the active TTS provider label (`"gemini"`, `"sherpa-vits"`, `"espeak-ng"`, or `"unavailable"`).
     #[must_use]
     pub fn active_tts_provider(&self) -> String {
-        if let Some(cloud) = &self.cloud
-            && cloud.has_tts_provider()
-        {
-            cloud.active_tts_provider()
+        if self.has_healthy_cloud_tts() {
+            return "gemini".to_string();
+        }
+        if matches!(
+            self.last_tts_provider.as_str(),
+            "sherpa-vits" | "espeak-ng"
+        ) {
+            return self.last_tts_provider.clone();
+        }
+        if self.tts.is_some() {
+            "sherpa-vits".to_string()
+        } else if self.espeak_bin.is_some() {
+            "espeak-ng".to_string()
         } else {
-            self.tts_backend_name().to_string()
+            "unavailable".to_string()
         }
     }
 
@@ -1263,7 +1295,11 @@ impl SpeechEngine {
                 collect,
                 t0,
             ) {
-                Ok(CloudTtsOutcome::Completed(result)) => return Ok(result),
+                Ok(CloudTtsOutcome::Completed(result)) => {
+                    self.last_tts_provider = "gemini".to_string();
+                    self.active_tts_model_fingerprint = self.compute_active_tts_fingerprint(lang);
+                    return Ok(result);
+                }
                 Ok(CloudTtsOutcome::FallbackToLocal(err)) => {
                     tracing::warn!(
                         %lang,
@@ -1298,6 +1334,14 @@ impl SpeechEngine {
 
         let plan = build_synthesis_plan(text_chunks, lang);
         if plan.is_empty() {
+            self.last_tts_provider = if self.tts.is_some() {
+                "sherpa-vits".to_string()
+            } else if self.espeak_bin.is_some() {
+                "espeak-ng".to_string()
+            } else {
+                "unavailable".to_string()
+            };
+            self.active_tts_model_fingerprint = self.compute_active_tts_fingerprint(lang);
             let elapsed = t0.elapsed().as_millis() as u64;
             return Ok((
                 None,
@@ -1363,6 +1407,7 @@ impl SpeechEngine {
         }
 
         let total_ms = t0.elapsed().as_millis() as u64;
+        self.active_tts_model_fingerprint = self.compute_active_tts_fingerprint(lang);
         let metrics = TtsSynthMetrics {
             first_chunk_ms: first_chunk_ms.unwrap_or(total_ms),
             total_ms,
@@ -1372,6 +1417,7 @@ impl SpeechEngine {
             tts_first_chunk_ms = metrics.first_chunk_ms,
             tts_total_ms = metrics.total_ms,
             backend = self.tts_backend_name(),
+            provider = %self.active_tts_provider(),
             "TTS synthesis completed"
         );
 
@@ -1423,16 +1469,20 @@ impl SpeechEngine {
             && let Some(piper) = &self.tts
             && let Some(audio) = try_synthesize_piper(piper, sentence, self.espeak_bin.as_deref())
         {
+            self.last_tts_provider = "sherpa-vits".to_string();
             return Ok(audio);
         }
 
         if let Some(espeak_path) = self.espeak_bin.as_deref() {
-            return synthesize_with_espeak(espeak_path, sentence, lang, speed);
+            let audio = synthesize_with_espeak(espeak_path, sentence, lang, speed)?;
+            self.last_tts_provider = "espeak-ng".to_string();
+            return Ok(audio);
         }
 
         if let Some(piper) = &self.tts
             && let Some(audio) = try_synthesize_piper(piper, sentence, None)
         {
+            self.last_tts_provider = "sherpa-vits".to_string();
             return Ok(audio);
         }
 
@@ -1537,7 +1587,8 @@ fn synthesize_cloud_tts_streaming(
         }
 
         if sent_any {
-            let pause_samples = ((u64::from(sr) * u64::from(COUPLET_PAUSE_MS)) / 1000) as usize;
+            let pause_samples =
+                ((u64::from(sr) * u64::from(CLOUD_COUPLET_PAUSE_MS)) / 1000) as usize;
             let pause_chunk = PcmChunk {
                 samples: vec![0_i16; pause_samples],
                 sample_rate_hz: sr,
@@ -3966,5 +4017,198 @@ mod tests {
         assert!(coalesced[0].0.contains("அகர முதல"));
         assert!(coalesced[0].0.contains("பகவன் முதற்றே"));
         assert_eq!(coalesced[0].1, Language::Tamil);
+    }
+
+    fn spawn_sync_gemini_tts_mock(
+        wav_b64: String,
+        allow_gemini: Arc<std::sync::atomic::AtomicBool>,
+    ) -> String {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock tts server");
+        let addr = listener.local_addr().expect("local_addr");
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut sock) = stream else {
+                    break;
+                };
+                let mut buf = Vec::with_capacity(2048);
+                let mut tmp = [0_u8; 1024];
+                while let Ok(n) = sock.read(&mut tmp) {
+                    if n == 0 {
+                        break;
+                    }
+                    buf.extend_from_slice(&tmp[..n]);
+                    if buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                        break;
+                    }
+                }
+                let (status, reason, body) = if allow_gemini.load(std::sync::atomic::Ordering::SeqCst)
+                {
+                    (
+                        200,
+                        "OK",
+                        serde_json::json!({
+                            "candidates": [{
+                                "content": {
+                                    "parts": [{
+                                        "inlineData": {
+                                            "mimeType": "audio/wav",
+                                            "data": wav_b64
+                                        }
+                                    }]
+                                }
+                            }]
+                        })
+                        .to_string(),
+                    )
+                } else {
+                    (
+                        401,
+                        "Unauthorized",
+                        r#"{"error":{"code":401,"message":"ACCESS_TOKEN_TYPE_UNSUPPORTED"}}"#
+                            .to_string(),
+                    )
+                };
+                let resp = format!(
+                    "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = sock.write_all(resp.as_bytes());
+                let _ = sock.flush();
+            }
+        });
+        format!("http://{addr}")
+    }
+
+    #[test]
+    fn cloud_tts_uses_450ms_couplet_pause_and_tracks_fallback_and_hot_reload_provider() {
+        use base64::Engine as _;
+        use kural_core::CloudConfig;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::time::SystemTime;
+
+        assert_eq!(CLOUD_COUPLET_PAUSE_MS, 450);
+
+        let wav = crate::cloud::encode_pcm16k_f32_to_wav(&[0.2_f32; 160]);
+        let wav_b64 = base64::engine::general_purpose::STANDARD.encode(&wav);
+        let allow_gemini = Arc::new(AtomicBool::new(true));
+        let mock_url = spawn_sync_gemini_tts_mock(wav_b64, Arc::clone(&allow_gemini));
+
+        let dir = TempDir::new().expect("tempdir");
+        let secrets_path = dir.path().join("secrets.toml");
+        fs::write(
+            &secrets_path,
+            "[cloud]\ngemini_api_keys = [\"AIzaMockCloudTts1\"]\n",
+        )
+        .unwrap();
+
+        let cloud_cfg = CloudConfig {
+            enabled: true,
+            skip_local_onnx: true,
+            gemini_api_base: mock_url,
+            gemini_api_keys: vec!["AIzaMockCloudTts1".to_string()],
+            ..CloudConfig::default()
+        };
+        let router = Arc::new(CloudRouter::with_secrets_path(
+            cloud_cfg,
+            Some(secrets_path.clone()),
+        ));
+
+        let espeak_bin = find_espeak_ng_binary();
+        let mut engine = SpeechEngine::with_espeak_bin_and_cloud(
+            dir.path(),
+            Language::Tamil,
+            &AiConfig::default(),
+            espeak_bin.clone(),
+            Some(Arc::clone(&router)),
+            true,
+        )
+        .expect("init engine");
+
+        assert_eq!(engine.active_tts_provider(), "gemini");
+        let fp_gemini = engine.active_tts_model_fingerprint();
+
+        let (tx, mut rx) = mpsc::channel(16);
+        let cancel = CancellationToken::new();
+        let (collected, _) = engine
+            .synthesize_streaming_collecting_timed(
+                &[
+                    "அகர முதல எழுத்தெல்லாம் ஆதி",
+                    "பகவன் முதற்றே உலகு",
+                    "எழுத்துக்கெல்லாம் அகரம் முதல்.",
+                ],
+                Language::Tamil,
+                1.0,
+                &cancel,
+                &tx,
+            )
+            .expect("cloud tts streaming");
+        assert!(collected.is_some());
+
+        let mut chunks = Vec::new();
+        while let Ok(chunk) = rx.try_recv() {
+            chunks.push(chunk);
+        }
+        // Chunk 0 (Kural), Chunk 1 (450 ms pause), Chunk 2 (Meaning)
+        assert_eq!(chunks.len(), 3);
+        let expected_pause = ((16_000_u64 * u64::from(CLOUD_COUPLET_PAUSE_MS)) / 1000) as usize;
+        assert_eq!(chunks[1].samples.len(), expected_pause);
+        assert!(chunks[1].samples.iter().all(|&s| s == 0));
+        assert_eq!(engine.active_tts_provider(), "gemini");
+
+        if espeak_bin.is_some() {
+            // Simulate 401 disabling the Gemini key and falling back to local espeak-ng.
+            allow_gemini.store(false, Ordering::SeqCst);
+            let t_bad = SystemTime::now() + Duration::from_secs(2);
+            fs::write(
+                &secrets_path,
+                "[cloud]\ngemini_api_keys = [\"AQ.BadKeyFallback2\"]\n",
+            )
+            .unwrap();
+            fs::File::options()
+                .write(true)
+                .open(&secrets_path)
+                .unwrap()
+                .set_modified(t_bad)
+                .unwrap();
+
+            // Exhaust all healthy Gemini keys via 401 so fallback hits espeak-ng.
+            // Note: AIzaMockCloudTts1 + AQ.BadKeyFallback2 are both in pool; mock returns 401 for all.
+            let (tx2, _rx2) = mpsc::channel(16);
+            let (fallback_pcm, _) = engine
+                .synthesize_streaming_collecting_timed(
+                    &["Hello fallback"],
+                    Language::English,
+                    1.0,
+                    &cancel,
+                    &tx2,
+                )
+                .expect("fallback to espeak-ng");
+            assert!(fallback_pcm.is_some());
+            assert_eq!(engine.active_tts_provider(), "espeak-ng");
+            assert_eq!(engine.tts_backend_name(), "espeak-ng");
+            assert_ne!(engine.active_tts_model_fingerprint(), fp_gemini);
+
+            // Hot-reload restores Gemini keys -> provider & fingerprint switch back to Gemini.
+            allow_gemini.store(true, Ordering::SeqCst);
+            let t_good = SystemTime::now() + Duration::from_secs(4);
+            fs::write(
+                &secrets_path,
+                "[cloud]\ngemini_api_keys = [\"AIzaRecoveredHotReload3\"]\n",
+            )
+            .unwrap();
+            fs::File::options()
+                .write(true)
+                .open(&secrets_path)
+                .unwrap()
+                .set_modified(t_good)
+                .unwrap();
+
+            assert_eq!(engine.active_tts_provider(), "gemini");
+            assert_eq!(engine.tts_backend_name(), "cloud-gemini-tts");
+            assert_eq!(engine.active_tts_model_fingerprint(), fp_gemini);
+        }
     }
 }
